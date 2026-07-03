@@ -335,6 +335,51 @@ describe("simulation core verification", () => {
     expectReportToReconcile(runBattle(infantryVsWolvesDraft("verify-alpha")));
   });
 
+  it("does not stack split large squads on repeated starting positions", () => {
+    const result = runBattle({
+      seed: "large-deployment",
+      terrainId: "open_field",
+      startingDistance: 500,
+      armyA: {
+        squads: [
+          {
+            id: "A-large",
+            unitTypeId: "us_army_infantry",
+            count: 500,
+            loadoutId: "army_rifleman_standard",
+            formationId: "fireteam_spread",
+            deploymentRole: "support",
+            toggles: { grenades: true, extraAmmo: false, armor: "medium" },
+          },
+        ],
+      },
+      armyB: {
+        squads: [
+          {
+            id: "B-wolf",
+            unitTypeId: "wolf",
+            count: 1,
+            loadoutId: "wolf_natural",
+            formationId: "direct_swarm",
+            deploymentRole: "front",
+            toggles: {},
+          },
+        ],
+      },
+    });
+    const firstSample = result.timeline.samples[0]!;
+    const positions = result.timeline.unitMeta.flatMap((meta, index) => {
+      if (meta.armyId !== "A") {
+        return [];
+      }
+      const offset = index * TIMELINE_STRIDE;
+      return [`${firstSample.unitState[offset]}:${firstSample.unitState[offset + 2]}`];
+    });
+
+    expect(positions).toHaveLength(500);
+    expect(new Set(positions).size).toBe(500);
+  });
+
   it("keeps no-morale units from routing in a representative battle", () => {
     const result = runBattle(androidVsBearsDraft());
     const androidIds = new Set(

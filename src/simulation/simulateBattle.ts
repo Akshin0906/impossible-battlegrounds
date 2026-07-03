@@ -344,6 +344,9 @@ const formationOffset = (
   };
 };
 
+const formationRearDepth = (count: number, formation: FormationDefinition): number =>
+  Math.floor(Math.max(0, count - 1) / formationColumns(count, formation)) * formation.spacing;
+
 const roleDepth = (role: NormalizedSquad["deploymentRole"]): number => {
   if (role === "support") {
     return 22;
@@ -352,6 +355,25 @@ const roleDepth = (role: NormalizedSquad["deploymentRole"]): number => {
     return 10;
   }
   return 0;
+};
+
+const roleChunkDepth = (
+  role: NormalizedSquad["deploymentRole"],
+  squadOrdinal: number,
+  formation: FormationDefinition,
+  definition: UnitDefinition,
+): number => {
+  if (role === "flank") {
+    return 0;
+  }
+  const lanes = role === "support" ? 5 : 7;
+  const row = Math.floor(squadOrdinal / lanes);
+  const rowSpacing = Math.max(
+    role === "support" ? 12 : 8,
+    formation.spacing * 3,
+    definition.size * 4,
+  );
+  return row * rowSpacing;
 };
 
 const roleLane = (
@@ -368,6 +390,18 @@ const roleLane = (
   }
   return ((squadOrdinal % 7) - 3) * 10;
 };
+
+const deploymentRearDepth = (squads: NormalizedSquad[], registry: ContentRegistry): number =>
+  squads.reduce((deepest, squad, squadOrdinal) => {
+    const definition = registry.unitMap.get(squad.unitTypeId)!;
+    const formation = registry.formationMap.get(squad.formationId)!;
+    return Math.max(
+      deepest,
+      roleDepth(squad.deploymentRole) +
+        roleChunkDepth(squad.deploymentRole, squadOrdinal, formation, definition) +
+        formationRearDepth(squad.count, formation),
+    );
+  }, 0);
 
 const clampToTerrain = (terrain: RuntimeTerrain, position: Vec3, margin = 4): Vec3 => {
   const halfX = terrain.definition.size.x / 2 - margin;
@@ -525,13 +559,18 @@ const instantiateArmy = (
 ): { units: SimUnit[]; squads: SquadRuntime[] } => {
   const normalizedArmy = armyId === "A" ? setup.armyA : setup.armyB;
   const directionToEnemy = armyId === "A" ? 1 : -1;
-  const frontX = (armyId === "A" ? -1 : 1) * (setup.startingDistance / 2);
   const roleOrder = { front: 0, support: 1, flank: 2 };
   const sortedSquads = [...normalizedArmy.squads].sort(
     (a, b) =>
       roleOrder[a.deploymentRole] - roleOrder[b.deploymentRole] ||
       a.normalizedId.localeCompare(b.normalizedId),
   );
+  const terrainHalfX = terrain.definition.size.x / 2 - 4;
+  const frontDistance = Math.min(
+    setup.startingDistance / 2,
+    Math.max(0, terrainHalfX - deploymentRearDepth(sortedSquads, registry)),
+  );
+  const frontX = (armyId === "A" ? -1 : 1) * frontDistance;
   const units: SimUnit[] = [];
   const squads: SquadRuntime[] = [];
   let currentIndex = unitStartIndex;
@@ -549,8 +588,12 @@ const instantiateArmy = (
       formationBroken: false,
     };
     squads.push(squadRuntime);
-    const baseX = frontX - directionToEnemy * roleDepth(squad.deploymentRole);
     const baseZ = roleLane(squad.deploymentRole, squadOrdinal, armyId);
+    const baseX =
+      frontX -
+      directionToEnemy *
+        (roleDepth(squad.deploymentRole) +
+          roleChunkDepth(squad.deploymentRole, squadOrdinal, formation, definition));
     for (let index = 0; index < squad.count; index += 1) {
       const offset = formationOffset(index, squad.count, formation, directionToEnemy);
       const x = baseX + offset.x;
