@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-const DEFAULT_RESULT_HASH = "bb110fed";
+const DEFAULT_RESULT_HASH = "e0cb782c";
 
 const collectConsoleErrors = (page: Page): string[] => {
   const errors: string[] = [];

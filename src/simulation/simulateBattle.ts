@@ -6,6 +6,7 @@ import type {
   BattleReport,
   BattleResult,
   BattleTimeline,
+  BleedingState,
   CasualtySummary,
   DamageCause,
   FormationDefinition,
@@ -14,6 +15,7 @@ import type {
   NormalizedBattleSetup,
   NormalizedSquad,
   RuntimeTerrain,
+  UnitAction,
   UnitDefinition,
   UnitFinalState,
   Vec3,
@@ -126,6 +128,7 @@ type SimulationMetrics = {
   damageByCause: Record<DamageCause, number>;
   ammo: Map<string, AmmoMetric>;
   firstRout?: { squadId: string; time: number };
+  routAlertEmitted: Partial<Record<ArmyId, boolean>>;
   armyCollapse: Partial<Record<ArmyId, { armyId: ArmyId; time: number }>>;
 };
 
@@ -156,6 +159,7 @@ const createMetrics = (): SimulationMetrics => ({
   preventedDamage: { A: 0, B: 0 },
   damageByCause: emptyCasualtySummary(),
   ammo: new Map(),
+  routAlertEmitted: {},
   armyCollapse: {},
 });
 
@@ -188,6 +192,9 @@ const isAlive = (unit: SimUnit): boolean => unit.healthState !== "dead";
 
 const isCombatEffective = (unit: SimUnit): boolean =>
   unit.healthState !== "dead" && unit.healthState !== "downed";
+
+const isRoutedSurvivor = (unit: { moraleState: string; healthState: string }): boolean =>
+  unit.moraleState === "routing" && unit.healthState !== "dead" && unit.healthState !== "downed";
 
 const hasCombatEffectiveArmy = (units: SimUnit[], armyId: ArmyId): boolean =>
   units.some((unit) => unit.armyId === armyId && isCombatEffective(unit));
@@ -730,6 +737,9 @@ const targetScore = (
   if (profile.targetPriority === "isolated") {
     score -= candidate.isInFormation ? 0 : 1400;
   }
+  if (candidate.moraleState === "routing") {
+    score += 4000;
+  }
   return score;
 };
 
@@ -741,7 +751,7 @@ const findTarget = (
   let best: SimUnit | undefined;
   let bestScore = Number.POSITIVE_INFINITY;
   for (const candidate of units) {
-    if (candidate.armyId === unit.armyId || !isAlive(candidate)) {
+    if (candidate.armyId === unit.armyId || !isCombatEffective(candidate)) {
       continue;
     }
     const distanceSquared = distanceSq2(unit.position, candidate.position);
@@ -766,11 +776,11 @@ const findTarget = (
   return best;
 };
 
-const findNearestAliveEnemy = (unit: SimUnit, units: SimUnit[]): SimUnit | undefined => {
+const findNearestActiveEnemy = (unit: SimUnit, units: SimUnit[]): SimUnit | undefined => {
   let best: SimUnit | undefined;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const candidate of units) {
-    if (candidate.armyId === unit.armyId || !isAlive(candidate)) {
+    if (candidate.armyId === unit.armyId || !isCombatEffective(candidate)) {
       continue;
     }
     const distanceSquared = distanceSq2(unit.position, candidate.position);
@@ -806,11 +816,15 @@ const pickWoundLocation = (rng: DeterministicRng): WoundLocation => {
   return "right_leg";
 };
 
+const routThresholdFor = (unit: SimUnit): number =>
+  unit.aiProfile.moraleStyle === "fearless" ? 8 : unit.aiProfile.moraleStyle === "animal" ? 24 : 18;
+
 const applyMoraleLoss = (
   unit: SimUnit,
   amount: number,
   time: number,
   events: BattleEvent[],
+  metrics: SimulationMetrics,
 ): void => {
   if (hasNoMorale(unit) || unit.healthState === "dead" || unit.healthState === "downed") {
     return;
@@ -826,7 +840,7 @@ const applyMoraleLoss = (
   const resistanceModifier = clamp(1 - unit.definition.suppressionResistance / 185, 0.32, 1);
   const formationModifier = unit.isInFormation ? 1 / unit.formation.moraleModifier : 1;
   const adjustedAmount = amount * styleModifier * resistanceModifier * formationModifier;
-  const routeThreshold = unit.aiProfile.moraleStyle === "fearless" ? 8 : 18;
+  const routeThreshold = routThresholdFor(unit);
   unit.morale = quantize(clamp(unit.morale - adjustedAmount, 0, 100), 0.01);
   if (unit.morale < 42 && unit.moraleState === "steady") {
     unit.moraleState = "shaken";
@@ -851,8 +865,33 @@ const applyMoraleLoss = (
     }
     return;
   }
-  if (unit.morale <= routeThreshold) {
-    unit.moraleState = "shaken";
+  if (unit.morale <= routeThreshold && unit.moraleState !== "routing") {
+    unit.moraleState = "routing";
+    unit.currentAction = "routing";
+    unit.isInFormation = false;
+    metrics.firstRout ??= { squadId: unit.squadId, time };
+    events.push({
+      time,
+      tick: Math.round(time / TICK_SECONDS),
+      type: "rout",
+      actorUnitId: unit.id,
+      squadId: unit.squadId,
+      armyId: unit.armyId,
+      position: unit.position,
+      message: `${unit.definition.displayName} broke and is routing.`,
+    });
+    if (!metrics.routAlertEmitted[unit.armyId]) {
+      metrics.routAlertEmitted[unit.armyId] = true;
+      events.push({
+        time,
+        tick: Math.round(time / TICK_SECONDS),
+        type: "major_alert",
+        squadId: unit.squadId,
+        armyId: unit.armyId,
+        position: unit.position,
+        message: `Army ${unit.armyId} units are breaking and routing.`,
+      });
+    }
   }
 };
 
@@ -862,6 +901,7 @@ const moraleShockNearby = (
   amount: number,
   time: number,
   events: BattleEvent[],
+  metrics: SimulationMetrics,
 ): void => {
   for (const unit of units) {
     if (unit.armyId === source.armyId || !isAlive(unit)) {
@@ -869,7 +909,52 @@ const moraleShockNearby = (
     }
     const range = source.definition.fear > 40 ? 38 : 22;
     if (distanceSq2(source.position, unit.position) <= range * range) {
-      applyMoraleLoss(unit, amount, time, events);
+      applyMoraleLoss(unit, amount, time, events, metrics);
+    }
+  }
+};
+
+const applyCasualtyShock = (
+  shockEvents: BattleEvent[],
+  units: SimUnit[],
+  time: number,
+  events: BattleEvent[],
+  metrics: SimulationMetrics,
+): void => {
+  if (shockEvents.length === 0) {
+    return;
+  }
+  const squadLosses = new Map<string, { dead: number; initial: number }>();
+  for (const unit of units) {
+    const entry = squadLosses.get(unit.squadId) ?? { dead: 0, initial: unit.squadInitialCount };
+    if (!isCombatEffective(unit)) {
+      entry.dead += 1;
+    }
+    squadLosses.set(unit.squadId, entry);
+  }
+  for (const shock of shockEvents) {
+    if (!shock.position || !shock.armyId) {
+      continue;
+    }
+    const isRoutShock = shock.type === "rout";
+    const radius = isRoutShock ? 14 : 20;
+    for (const ally of units) {
+      if (
+        ally.armyId !== shock.armyId ||
+        !isAlive(ally) ||
+        ally.id === shock.targetUnitId ||
+        ally.id === shock.actorUnitId
+      ) {
+        continue;
+      }
+      if (distanceSq2(ally.position, shock.position) > radius * radius) {
+        continue;
+      }
+      const losses = squadLosses.get(ally.squadId);
+      const decimation = losses ? 1 + losses.dead / Math.max(1, losses.initial) : 1;
+      const sameSquad = ally.squadId === shock.squadId;
+      const base = isRoutShock ? (sameSquad ? 3 : 1.5) : sameSquad ? 6 : 3;
+      applyMoraleLoss(ally, base * decimation, time, events, metrics);
     }
   }
 };
@@ -901,6 +986,37 @@ const setDead = (
     position: unit.position,
     damageCause: cause,
     message: `${unit.definition.displayName} killed by ${DAMAGE_CAUSE_LABEL[cause]}.`,
+  });
+};
+
+const setDowned = (
+  unit: SimUnit,
+  cause: DamageCause,
+  time: number,
+  events: BattleEvent[],
+  rng: DeterministicRng,
+): void => {
+  unit.health = 0;
+  unit.healthState = "downed";
+  unit.currentAction = "downed";
+  unit.timeDowned = time;
+  unit.isInFormation = false;
+  if (unit.bleedingState === "none") {
+    unit.bleedingState = "light";
+  }
+  if (rng.chance(0.3)) {
+    unit.bleedingState = unit.bleedingState === "severe" ? "light" : "none";
+  }
+  events.push({
+    time,
+    tick: Math.round(time / TICK_SECONDS),
+    type: "unit_down",
+    targetUnitId: unit.id,
+    armyId: unit.armyId,
+    squadId: unit.squadId,
+    position: unit.position,
+    damageCause: cause,
+    message: `${unit.definition.displayName} is down and out of the fight.`,
   });
 };
 
@@ -1002,15 +1118,33 @@ const applyDamage = (
     }
   }
 
-  if (
-    target.health <= 0 ||
-    target.wounds.some((wound) => wound.location === "head" && wound.severity === "critical")
-  ) {
+  const wasDownedBeforeHit = target.healthState === "downed";
+  const headCritical = target.wounds.some(
+    (wound) => wound.location === "head" && wound.severity === "critical",
+  );
+  if (target.health <= 0) {
+    const overkill = -target.health;
+    const catastrophic = cause === "explosion" || cause === "trampling";
+    const downedChance =
+      headCritical || wasDownedBeforeHit
+        ? 0
+        : clamp(0.5 - overkill / (catastrophic ? 60 : 110), 0, 0.5);
+    if (downedChance > 0 && rng.chance(downedChance)) {
+      setDowned(target, cause, time, events, rng);
+    } else {
+      setDead(target, cause, time, events, actor);
+    }
+  } else if (headCritical) {
     setDead(target, cause, time, events, actor);
-  } else {
+  } else if (!wasDownedBeforeHit) {
     target.healthState = healthStateForHealth(target.health, target.wounds);
   }
-  applyMoraleLoss(target, damage * 0.16 + target.suppression * 0.025, time, events);
+  applyMoraleLoss(target, damage * 0.16 + target.suppression * 0.025, time, events, metrics);
+};
+
+const DOWNED_BLEED_OUT_SECONDS: Record<Exclude<BleedingState, "none">, number> = {
+  severe: 10,
+  light: 32,
 };
 
 const applyBleeding = (
@@ -1020,6 +1154,26 @@ const applyBleeding = (
   metrics: SimulationMetrics,
 ): void => {
   if (!isAlive(unit) || unit.bleedingState === "none") {
+    return;
+  }
+  if (unit.healthState === "downed") {
+    if (
+      unit.timeDowned !== undefined &&
+      time - unit.timeDowned >= DOWNED_BLEED_OUT_SECONDS[unit.bleedingState]
+    ) {
+      setDead(unit, "bleed_out", time, events);
+      events.push({
+        time,
+        tick: Math.round(time / TICK_SECONDS),
+        type: "bleed_out",
+        targetUnitId: unit.id,
+        armyId: unit.armyId,
+        squadId: unit.squadId,
+        position: unit.position,
+        damageCause: "bleed_out",
+        message: `${unit.definition.displayName} bled out while down.`,
+      });
+    }
     return;
   }
   const loss = unit.bleedingState === "severe" ? 0.52 : 0.12;
@@ -1296,7 +1450,8 @@ const fireWeapon = (
     if (weapon.meleeReach > 0) {
       const chargeModifier = actionBeforeAttack === "charging" ? 1.25 : 1;
       const formationModifier = attacker.isInFormation ? attacker.formation.cohesionModifier : 0.88;
-      damage *= chargeModifier * formationModifier;
+      const fatigueModifier = 0.75 + 0.25 * clamp(attacker.stamina / 50, 0, 1);
+      damage *= chargeModifier * formationModifier * fatigueModifier;
     }
     if (weapon.damageCause === "trampling" && target.definition.size < attacker.definition.size) {
       damage *= 1.25;
@@ -1341,6 +1496,7 @@ const fireWeapon = (
         (attacker.definition.fear + attacker.fearBoost) * 0.035,
         time,
         events,
+        metrics,
       );
       events.push({
         time,
@@ -1363,6 +1519,7 @@ const movementSpeed = (unit: SimUnit, terrain: RuntimeTerrain): number => {
   const woundPenalty = unit.wounds.some((wound) => wound.location.includes("leg")) ? 0.62 : 1;
   const moralePenalty = unit.moraleState === "shaken" ? 0.88 : 1;
   const armorPenalty = unit.armorBoost > 8 ? 0.9 : 1;
+  const fatiguePenalty = 0.72 + 0.28 * clamp(unit.stamina / 60, 0, 1);
   return Math.max(
     0.5,
     (unit.definition.speed + unit.speedBoost) *
@@ -1370,7 +1527,8 @@ const movementSpeed = (unit: SimUnit, terrain: RuntimeTerrain): number => {
       unit.formation.movementSpeedModifier *
       woundPenalty *
       moralePenalty *
-      armorPenalty,
+      armorPenalty *
+      fatiguePenalty,
   );
 };
 
@@ -1447,10 +1605,41 @@ const updateMovement = (
   }
   unit.rotationY = headingTo(unit.position, target.position);
   unit.currentAction = "firing";
-  if (unit.coverQuality > 0.2) {
-    const key = unit.armyId;
-    void key;
+};
+
+const STAMINA_DELTA_BY_ACTION: Partial<Record<UnitAction, number>> = {
+  charging: -2.4,
+  melee: -1.6,
+  routing: -1.2,
+  advancing: -0.55,
+};
+
+const updateStamina = (unit: SimUnit): void => {
+  const delta = STAMINA_DELTA_BY_ACTION[unit.currentAction] ?? 1;
+  unit.stamina = quantize(clamp(unit.stamina + delta * TICK_SECONDS, 0, 100), 0.01);
+};
+
+const fleeFromBattle = (unit: SimUnit, units: SimUnit[], terrain: RuntimeTerrain): void => {
+  unit.currentAction = "routing";
+  unit.coverQuality = Math.max(0, unit.coverQuality - 0.02);
+  const halfX = terrain.definition.size.x / 2 - 6;
+  const homeX = unit.armyId === "A" ? -halfX : halfX;
+  const enemy = findNearestActiveEnemy(unit, units);
+  if (Math.abs(unit.position.x - homeX) < 3) {
+    if (enemy) {
+      unit.rotationY = headingTo(unit.position, enemy.position);
+    }
+    return;
   }
+  const awayZ = enemy ? unit.position.z - enemy.position.z : 0;
+  const fleeTarget = clampToTerrain(terrain, {
+    x: homeX,
+    y: unit.position.y,
+    z: unit.position.z + Math.sign(awayZ) * 14,
+  });
+  const speed = movementSpeed(unit, terrain) * TICK_SECONDS * 1.08;
+  unit.position = moveTowardOpen(terrain, unit.position, fleeTarget, speed);
+  unit.rotationY = headingTo(unit.position, fleeTarget);
 };
 
 const processUnit = (
@@ -1475,8 +1664,31 @@ const processUnit = (
       unit.moraleState = "steady";
     }
   }
+  if (
+    unit.moraleState === "routing" &&
+    canAct(unit) &&
+    unit.suppression < 10 &&
+    time - unit.lastDamageTime > 10
+  ) {
+    unit.morale = clamp(unit.morale + 0.4, 0, 100);
+    if (unit.morale > 55) {
+      unit.moraleState = "shaken";
+      unit.currentAction = "waiting";
+      events.push({
+        time,
+        tick: Math.round(time / TICK_SECONDS),
+        type: "major_alert",
+        actorUnitId: unit.id,
+        squadId: unit.squadId,
+        armyId: unit.armyId,
+        position: unit.position,
+        message: `${unit.definition.displayName} rallied and rejoined the fight.`,
+      });
+    }
+  }
   if (isAlive(unit)) {
     applyBleeding(unit, time, events, metrics);
+    updateStamina(unit);
   }
   if (!wasCombatEffectiveAtTickStart && !canAct(unit)) {
     if (unit.healthState === "downed") {
@@ -1487,9 +1699,16 @@ const processUnit = (
     }
     return;
   }
+  if (unit.moraleState === "routing") {
+    fleeFromBattle(unit, units, terrain);
+    if (wasDeadAtTurnStart) {
+      unit.currentAction = "dead";
+    }
+    return;
+  }
   updateReloads(unit, time, metrics);
   const target = findTarget(unit, units, terrain);
-  const contactTarget = target ?? findNearestAliveEnemy(unit, units);
+  const contactTarget = target ?? findNearestActiveEnemy(unit, units);
   unit.targetUnitIndex = contactTarget?.index;
   if (!target) {
     if (contactTarget) {
@@ -1506,7 +1725,7 @@ const processUnit = (
   const nearbyFear = target.definition.fear + target.fearBoost;
   if (nearbyFear > 30 && distance < 34) {
     metrics.fearEvents += nearbyFear > 60 ? 1 : 0;
-    applyMoraleLoss(unit, nearbyFear * 0.012, time, events);
+    applyMoraleLoss(unit, nearbyFear * 0.012, time, events, metrics);
   }
   const weapon = chooseWeapon(unit, target, units, distance, time);
   if (weapon) {
@@ -1555,7 +1774,7 @@ const updateFormationBreaks = (
       for (const unit of squadUnits) {
         unit.isInFormation = false;
         unit.formationCohesion = clamp(unit.formationCohesion * 0.52, 0, 100);
-        applyMoraleLoss(unit, 8, time, events);
+        applyMoraleLoss(unit, 8, time, events, metrics);
       }
       events.push({
         time,
@@ -1629,6 +1848,9 @@ const closestContestingDistance = (units: SimUnit[]): number => {
   return quantize(closest, 0.1);
 };
 
+const isFightingUnit = (unit: SimUnit): boolean =>
+  isCombatEffective(unit) && unit.moraleState !== "routing";
+
 const evaluateOutcome = (units: SimUnit[], time: number): BattleOutcome | undefined => {
   const livingA = hasLivingArmy(units, "A");
   const livingB = hasLivingArmy(units, "B");
@@ -1644,9 +1866,29 @@ const evaluateOutcome = (units: SimUnit[], time: number): BattleOutcome | undefi
   if (!livingB) {
     return { kind: "army_a_victory", reason: "Army B has no living units." };
   }
+  const fightingA = units.some((unit) => unit.armyId === "A" && isFightingUnit(unit));
+  const fightingB = units.some((unit) => unit.armyId === "B" && isFightingUnit(unit));
+  if (!fightingA && !fightingB) {
+    return {
+      kind: "draw",
+      reason: `Both armies lost all combat-effective units at ${quantize(time, 0.1)} seconds.`,
+    };
+  }
+  if (!fightingA) {
+    return {
+      kind: "army_b_victory",
+      reason: "Army A has no combat-effective units left; its survivors are routed or down.",
+    };
+  }
+  if (!fightingB) {
+    return {
+      kind: "army_a_victory",
+      reason: "Army B has no combat-effective units left; its survivors are routed or down.",
+    };
+  }
   const canAffect = (armyId: ArmyId): boolean =>
     units
-      .filter((unit) => unit.armyId === armyId && isCombatEffective(unit))
+      .filter((unit) => unit.armyId === armyId && isFightingUnit(unit))
       .some((unit) =>
         unit.weaponRuntimes.some(
           (runtime) =>
@@ -1733,7 +1975,7 @@ const buildArmyReport = (
     if (unit.healthState === "dead" && unit.deathCause) {
       casualtiesByCause[unit.deathCause] += 1;
     }
-    if (unit.moraleState === "routing" && unit.healthState !== "dead") {
+    if (isRoutedSurvivor(unit)) {
       casualtiesByCause.rout_combat_ineffective += 1;
     }
   }
@@ -1774,9 +2016,7 @@ const buildArmyReport = (
     wounded: armyUnits.filter(
       (unit) => unit.healthState === "wounded" || unit.healthState === "critically_wounded",
     ).length,
-    routed: armyUnits.filter(
-      (unit) => unit.moraleState === "routing" && unit.healthState !== "dead",
-    ).length,
+    routed: armyUnits.filter(isRoutedSurvivor).length,
     downed: armyUnits.filter((unit) => unit.healthState === "downed").length,
     casualtiesByCause,
     ammo,
@@ -1826,8 +2066,7 @@ const buildKeyFactors = (
     }
     if (loser) {
       const loserRouted = units.filter(
-        (unit) =>
-          unit.armyId === loser && unit.moraleState === "routing" && unit.healthState !== "dead",
+        (unit) => unit.armyId === loser && isRoutedSurvivor(unit),
       ).length;
       if (loserRouted > 0) {
         factors.push({
@@ -1890,9 +2129,7 @@ const buildReport = (
     totalWounded: finalUnits.filter(
       (unit) => unit.healthState === "wounded" || unit.healthState === "critically_wounded",
     ).length,
-    totalRouted: finalUnits.filter(
-      (unit) => unit.moraleState === "routing" && unit.healthState !== "dead",
-    ).length,
+    totalRouted: finalUnits.filter(isRoutedSurvivor).length,
     armies: { A: armyA, B: armyB },
     morale: {
       firstRout: metrics.firstRout,
@@ -1900,9 +2137,7 @@ const buildReport = (
       armyCollapses: (["A", "B"] as const).flatMap((armyId) =>
         metrics.armyCollapse[armyId] ? [metrics.armyCollapse[armyId]] : [],
       ),
-      unitsRouted: finalUnits.filter(
-        (unit) => unit.moraleState === "routing" && unit.healthState !== "dead",
-      ).length,
+      unitsRouted: finalUnits.filter(isRoutedSurvivor).length,
       formationBreaks: metrics.formationBreaks,
       fearEvents: metrics.fearEvents,
     },
@@ -1931,7 +2166,7 @@ const updateArmyCollapse = (
       continue;
     }
     const armyUnits = units.filter(
-      (unit) => unit.armyId === armyId && unit.healthState !== "dead" && !hasNoMorale(unit),
+      (unit) => unit.armyId === armyId && isCombatEffective(unit) && !hasNoMorale(unit),
     );
     if (armyUnits.length === 0) {
       continue;
@@ -1976,6 +2211,7 @@ export const simulateBattle = (
     const tickStartEffective = new Set(
       stableUnits.filter(isCombatEffective).map((unit) => unit.id),
     );
+    const eventCountBeforeTick = events.length;
     for (const unit of stableUnits) {
       processUnit(
         unit,
@@ -1988,6 +2224,15 @@ export const simulateBattle = (
         tickStartEffective.has(unit.id),
       );
     }
+    applyCasualtyShock(
+      events
+        .slice(eventCountBeforeTick)
+        .filter((event) => event.type === "death" || event.type === "rout"),
+      stableUnits,
+      time,
+      events,
+      metrics,
+    );
     updateFormationBreaks(squads, units, time, events, metrics);
     updateArmyCollapse(units, time, events, metrics);
     normalizeTerminalActions(units);

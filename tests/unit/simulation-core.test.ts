@@ -36,9 +36,9 @@ const REQUIRED_UNIT_IDS = [
 const REQUIRED_TERRAIN_IDS = ["open_field", "forest", "urban_blocks", "rocky_hills"] as const;
 
 const EXPECTED_RESULT_HASHES = {
-  infantryVsWolvesAlpha: "06efc681",
-  infantryVsWolvesBeta: "1396f65d",
-  androidVsBears: "c8818c7e",
+  infantryVsWolvesAlpha: "0554de30",
+  infantryVsWolvesBeta: "3f432e1a",
+  androidVsBears: "acf9da5f",
 } as const;
 
 const infantryVsWolvesDraft = (
@@ -143,13 +143,15 @@ const armyTotals = (army: ArmyReport) => ({
 const isWounded = (unit: UnitFinalState): boolean =>
   unit.healthState === "wounded" || unit.healthState === "critically_wounded";
 
+const isRoutedSurvivor = (unit: UnitFinalState): boolean =>
+  unit.moraleState === "routing" && unit.healthState !== "dead" && unit.healthState !== "downed";
+
 const countUnits = (units: UnitFinalState[]) => ({
   startingUnits: units.length,
   survivors: units.filter((unit) => unit.healthState !== "dead").length,
   dead: units.filter((unit) => unit.healthState === "dead").length,
   wounded: units.filter(isWounded).length,
-  routed: units.filter((unit) => unit.moraleState === "routing" && unit.healthState !== "dead")
-    .length,
+  routed: units.filter(isRoutedSurvivor).length,
   downed: units.filter((unit) => unit.healthState === "downed").length,
 });
 
@@ -169,7 +171,7 @@ const expectArmyReportToReconcile = (armyReport: ArmyReport, units: UnitFinalSta
     if (unit.healthState === "dead" && unit.deathCause) {
       expectedCasualtiesByCause[unit.deathCause] += 1;
     }
-    if (unit.moraleState === "routing" && unit.healthState !== "dead") {
+    if (isRoutedSurvivor(unit)) {
       expectedCasualtiesByCause.rout_combat_ineffective += 1;
     }
   }
@@ -195,13 +197,40 @@ const expectReportToReconcile = (result: BattleResult) => {
   );
 };
 
-const expectNoRouting = (result: BattleResult) => {
-  expect(result.finalUnits.map((unit) => unit.moraleState)).not.toContain("routing");
-  expect(result.timeline.events.filter((event) => event.type === "rout")).toEqual([]);
-  expect(result.report.totalRouted).toBe(0);
-  expect(result.report.morale.unitsRouted).toBe(0);
-  expect(result.report.morale.armyCollapse).toBeUndefined();
-  expect(result.report.morale.armyCollapses).toEqual([]);
+const expectRoutingConsistency = (result: BattleResult) => {
+  const routEventUnitIds = new Set(
+    result.timeline.events
+      .filter((event) => event.type === "rout")
+      .map((event) => event.actorUnitId),
+  );
+  for (const unit of result.finalUnits) {
+    if (unit.moraleState === "routing") {
+      expect(routEventUnitIds.has(unit.id)).toBe(true);
+    }
+  }
+  if (result.report.totalRouted > 0) {
+    expect(routEventUnitIds.size).toBeGreaterThan(0);
+  }
+  if (result.report.morale.firstRout) {
+    expect(routEventUnitIds.size).toBeGreaterThan(0);
+  }
+};
+
+const expectDownedConsistency = (result: BattleResult) => {
+  const downEventUnitIds = new Set(
+    result.timeline.events
+      .filter((event) => event.type === "unit_down")
+      .map((event) => event.targetUnitId),
+  );
+  for (const unit of result.finalUnits) {
+    if (unit.healthState === "downed") {
+      expect(downEventUnitIds.has(unit.id)).toBe(true);
+      expect(unit.timeDowned).toBeDefined();
+    }
+    if (unit.deathCause === "bleed_out" && unit.timeDowned !== undefined) {
+      expect(downEventUnitIds.has(unit.id)).toBe(true);
+    }
+  }
 };
 
 const expectCoreInvariants = (result: BattleResult) => {
@@ -216,7 +245,8 @@ const expectCoreInvariants = (result: BattleResult) => {
     expect(sample.unitState).toHaveLength(result.finalUnits.length * TIMELINE_STRIDE);
   }
   expectReportToReconcile(result);
-  expectNoRouting(result);
+  expectRoutingConsistency(result);
+  expectDownedConsistency(result);
 };
 
 const listSourceFiles = (directory: string): string[] =>
@@ -305,7 +335,7 @@ describe("simulation core verification", () => {
     expectReportToReconcile(runBattle(infantryVsWolvesDraft("verify-alpha")));
   });
 
-  it("keeps units from routing in a representative battle", () => {
+  it("keeps no-morale units from routing in a representative battle", () => {
     const result = runBattle(androidVsBearsDraft());
     const androidIds = new Set(
       result.finalUnits
@@ -315,7 +345,12 @@ describe("simulation core verification", () => {
 
     expect(androidIds.size).toBeGreaterThan(0);
     expect(result.resultHash).toBe(EXPECTED_RESULT_HASHES.androidVsBears);
-    expectNoRouting(result);
+    expectRoutingConsistency(result);
+    for (const unit of result.finalUnits) {
+      if (androidIds.has(unit.id)) {
+        expect(unit.moraleState).not.toBe("routing");
+      }
+    }
     expect(
       result.timeline.events.filter(
         (event) => event.type === "rout" && event.actorUnitId && androidIds.has(event.actorUnitId),

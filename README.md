@@ -29,7 +29,7 @@ npm run perf:sample
 - Use Front, Support, or Flank per squad to control deterministic deployment.
 - Start battle to precompute the result before playback.
 - Orbit, pan, and zoom with mouse or trackpad in the battle view.
-- Use pause/play, 0.25x, 1x, 2x, and 4x playback controls.
+- Use pause/play, 0.25x, 1x, 2x, and 4x playback controls. Keyboard: Space toggles play/pause, arrow keys scrub 5 seconds, and 1–4 select playback speed.
 - Click a unit to inspect its current timeline state.
 - Use the camera button to download a local screenshot.
 - Skip to report to bypass playback.

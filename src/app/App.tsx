@@ -35,14 +35,15 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type {
-  AmmoWeaponReport,
-  ArmyDraft,
-  ArmyId,
-  BattleResult,
-  BattleSetupDraft,
-  DeploymentRole,
-  SquadDraft,
+import {
+  TIMELINE_STRIDE,
+  type AmmoWeaponReport,
+  type ArmyDraft,
+  type ArmyId,
+  type BattleResult,
+  type BattleSetupDraft,
+  type DeploymentRole,
+  type SquadDraft,
 } from "../domain/battle";
 import { loadContentRegistry, type ContentRegistry } from "../domain/content";
 import { DAMAGE_CAUSE_LABEL, formatTime, summarizeOutcome } from "../domain/report";
@@ -147,6 +148,18 @@ const ammoStatsFor = (entry: AmmoWeaponReport) => [
 ];
 
 const distanceOptions = [10, 25, 50, 100, 200, 300, 500];
+
+const LOG_EVENT_TYPES = new Set([
+  "death",
+  "rout",
+  "unit_down",
+  "bleed_out",
+  "explosion",
+  "formation_break",
+  "major_alert",
+]);
+
+const PLAYBACK_SPEEDS = [0.25, 1, 2, 4] as const;
 
 const prefersReducedMotion = (): boolean =>
   typeof window.matchMedia === "function" &&
@@ -615,6 +628,32 @@ const ArmyPanel = ({
                   />
                 </label>
               </div>
+              <div aria-label={`${unit.displayName} base stats`} className="unit-stat-strip">
+                <span>
+                  <em>Health</em>
+                  {unit.baseHealth}
+                </span>
+                <span>
+                  <em>Speed</em>
+                  {unit.speed}
+                </span>
+                <span>
+                  <em>Training</em>
+                  {unit.training}
+                </span>
+                <span>
+                  <em>Morale</em>
+                  {unit.traits.includes("no_morale") ? "—" : unit.baseMorale}
+                </span>
+                <span>
+                  <em>Armor</em>
+                  {Math.round((unit.armor.ballistic + unit.armor.melee) / 2)}
+                </span>
+                <span>
+                  <em>Fear</em>
+                  {unit.fear}
+                </span>
+              </div>
               <div className="squad-grid">
                 <SelectMenu
                   invalid={!unit.allowedLoadouts.includes(squad.loadoutId)}
@@ -1038,20 +1077,73 @@ const PlaybackScreen = ({
     }
   }, [result.timeline.duration, time]);
 
+  useEffect(() => {
+    const duration = result.timeline.duration;
+    const listener = (event: KeyboardEvent) => {
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest("button, input, select, textarea, [contenteditable]")
+      ) {
+        return;
+      }
+      if (event.key === " ") {
+        event.preventDefault();
+        setPlaying((current) => !current);
+        return;
+      }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        const delta = event.key === "ArrowLeft" ? -5 : 5;
+        setTime((current) => Math.min(duration, Math.max(0, current + delta)));
+        return;
+      }
+      const speedIndex = ["1", "2", "3", "4"].indexOf(event.key);
+      if (speedIndex >= 0) {
+        setSpeed(PLAYBACK_SPEEDS[speedIndex]!);
+      }
+    };
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, [result.timeline.duration]);
+
   const selected = selectedUnitId ? unitStateAt(result, selectedUnitId, time) : undefined;
   const selectedFinal = selectedUnitId
     ? result.finalUnits.find((unit) => unit.id === selectedUnitId)
     : undefined;
   const selectedDefinition = selected ? registry.unitMap.get(selected.unitTypeId) : undefined;
-  const alerts = result.timeline.events
-    .filter((event) => event.type === "major_alert" && event.time <= time)
-    .slice(-5)
-    .reverse();
+  const logEvents = useMemo(
+    () =>
+      result.timeline.events.filter(
+        (event) => LOG_EVENT_TYPES.has(event.type) && event.message !== undefined,
+      ),
+    [result],
+  );
+  const visibleLog = useMemo(() => {
+    const passed: typeof logEvents = [];
+    for (const event of logEvents) {
+      if (event.time > time) {
+        break;
+      }
+      passed.push(event);
+    }
+    return passed.slice(-8).reverse();
+  }, [logEvents, time]);
+  const timelineMarkers = useMemo(() => {
+    const markers = result.timeline.events.filter(
+      (event) => event.type === "death" || event.type === "rout",
+    );
+    const step = Math.max(1, Math.ceil(markers.length / 320));
+    return markers.filter((_, index) => index % step === 0);
+  }, [result]);
   const isComplete = time >= result.timeline.duration;
   const battlefieldStatus = useMemo(() => {
     const states = allUnitStatesAt(result, time);
     let armyALiving = 0;
     let armyBLiving = 0;
+    let armyARouted = 0;
+    let armyBRouted = 0;
+    let armyADowned = 0;
+    let armyBDowned = 0;
     let armyACurrentHealth = 0;
     let armyAMaximumHealth = 0;
     let armyBCurrentHealth = 0;
@@ -1060,18 +1152,33 @@ const PlaybackScreen = ({
     for (const state of states) {
       const baseHealth = registry.unitMap.get(state.unitTypeId)?.baseHealth ?? 0;
       const clampedHealth = Math.max(0, Math.min(state.health, baseHealth));
+      const isDead = state.healthState === "dead";
+      const isDowned = state.healthState === "downed";
+      const isRouting = !isDead && !isDowned && state.moraleState === "routing";
 
       if (state.armyId === "A") {
         armyACurrentHealth += clampedHealth;
         armyAMaximumHealth += baseHealth;
-        if (state.healthState !== "dead") {
+        if (!isDead) {
           armyALiving += 1;
+        }
+        if (isDowned) {
+          armyADowned += 1;
+        }
+        if (isRouting) {
+          armyARouted += 1;
         }
       } else {
         armyBCurrentHealth += clampedHealth;
         armyBMaximumHealth += baseHealth;
-        if (state.healthState !== "dead") {
+        if (!isDead) {
           armyBLiving += 1;
+        }
+        if (isDowned) {
+          armyBDowned += 1;
+        }
+        if (isRouting) {
+          armyBRouted += 1;
         }
       }
     }
@@ -1085,12 +1192,16 @@ const PlaybackScreen = ({
         percent: armyAMaximumHealth > 0 ? (armyACurrentHealth / armyAMaximumHealth) * 100 : 0,
       },
       armyALiving,
+      armyARouted,
+      armyADowned,
       armyBHealth: {
         current: armyBCurrentHealth,
         maximum: armyBMaximumHealth,
         percent: armyBMaximumHealth > 0 ? (armyBCurrentHealth / armyBMaximumHealth) * 100 : 0,
       },
       armyBLiving,
+      armyBRouted,
+      armyBDowned,
       livingTotal,
       startingTotal: states.length,
     };
@@ -1125,7 +1236,7 @@ const PlaybackScreen = ({
           sceneRef={sceneRef}
         />
         <div className="stage-hint" id="battle-controls-hint">
-          Live 3D battlefield
+          Space play/pause · ← → scrub · 1–4 speed
         </div>
         <div
           aria-label="Battlefield unit population and army health"
@@ -1135,6 +1246,13 @@ const PlaybackScreen = ({
             <div className="army-a-count">
               <strong>{battlefieldStatus.armyALiving}</strong>
               <span>Army A</span>
+              {(battlefieldStatus.armyARouted > 0 || battlefieldStatus.armyADowned > 0) && (
+                <span className="battlefield-substat">
+                  {battlefieldStatus.armyARouted > 0 && `${battlefieldStatus.armyARouted} routed`}
+                  {battlefieldStatus.armyARouted > 0 && battlefieldStatus.armyADowned > 0 && " · "}
+                  {battlefieldStatus.armyADowned > 0 && `${battlefieldStatus.armyADowned} down`}
+                </span>
+              )}
             </div>
             <div>
               <strong>
@@ -1145,6 +1263,13 @@ const PlaybackScreen = ({
             <div className="army-b-count">
               <strong>{battlefieldStatus.armyBLiving}</strong>
               <span>Army B</span>
+              {(battlefieldStatus.armyBRouted > 0 || battlefieldStatus.armyBDowned > 0) && (
+                <span className="battlefield-substat">
+                  {battlefieldStatus.armyBRouted > 0 && `${battlefieldStatus.armyBRouted} routed`}
+                  {battlefieldStatus.armyBRouted > 0 && battlefieldStatus.armyBDowned > 0 && " · "}
+                  {battlefieldStatus.armyBDowned > 0 && `${battlefieldStatus.armyBDowned} down`}
+                </span>
+              )}
             </div>
           </div>
           <div className="army-health-rows">
@@ -1225,15 +1350,32 @@ const PlaybackScreen = ({
               {formatTime(time)} / {formatTime(result.timeline.duration)}
             </span>
           </div>
-          <input
-            aria-label="Timeline"
-            max={result.timeline.duration}
-            min={0}
-            step={0.1}
-            type="range"
-            value={time}
-            onChange={(event) => setTime(Number(event.target.value))}
-          />
+          <div className="timeline-track">
+            <input
+              aria-label="Timeline"
+              max={result.timeline.duration}
+              min={0}
+              step={0.1}
+              type="range"
+              value={time}
+              onChange={(event) => setTime(Number(event.target.value))}
+            />
+            {result.timeline.duration > 0 && (
+              <div aria-hidden="true" className="timeline-markers">
+                {timelineMarkers.map((event, index) => (
+                  <span
+                    className={
+                      event.type === "rout"
+                        ? "timeline-marker marker-rout"
+                        : `timeline-marker marker-${event.armyId?.toLowerCase() ?? "neutral"}`
+                    }
+                    key={`${index}-${event.tick}-${event.type}-${event.targetUnitId ?? event.actorUnitId ?? ""}`}
+                    style={{ left: `${(event.time / result.timeline.duration) * 100}%` }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
           <div className="icon-row playback-toolbar">
             <button
               aria-label={playing ? "Pause playback" : "Play playback"}
@@ -1243,7 +1385,7 @@ const PlaybackScreen = ({
             >
               {playing ? <Pause size={18} /> : <Play size={18} />}
             </button>
-            {[0.25, 1, 2, 4].map((value) => (
+            {PLAYBACK_SPEEDS.map((value) => (
               <button
                 className={speed === value ? "selected" : ""}
                 key={value}
@@ -1305,12 +1447,22 @@ const PlaybackScreen = ({
           </label>
         </div>
         <section className="panel alerts-panel">
-          <h2>Major alerts</h2>
-          <div className="alert-list">
-            {alerts.length === 0 ? (
-              <p>No major alerts yet.</p>
+          <h2>Battle log</h2>
+          <div className="alert-list battle-log">
+            {visibleLog.length === 0 ? (
+              <p>No battle events yet.</p>
             ) : (
-              alerts.map((alert) => <p key={`${alert.time}-${alert.message}`}>{alert.message}</p>)
+              visibleLog.map((event, index) => (
+                <p
+                  className={
+                    event.armyId ? `log-entry army-${event.armyId.toLowerCase()}` : "log-entry"
+                  }
+                  key={`${event.tick}-${event.type}-${event.actorUnitId ?? ""}-${event.targetUnitId ?? ""}-${event.armyId ?? ""}-${index}`}
+                >
+                  <span className="log-time">{formatTime(event.time)}</span>
+                  <span>{event.message}</span>
+                </p>
+              ))
             )}
           </div>
         </section>
@@ -1375,6 +1527,97 @@ const PlaybackScreen = ({
         </section>
       </aside>
     </main>
+  );
+};
+
+const CHART_WIDTH = 600;
+const CHART_HEIGHT = 150;
+const CHART_PAD_Y = 8;
+
+const StrengthChart = ({ result }: { result: BattleResult }) => {
+  const chart = useMemo(() => {
+    const samples = result.timeline.samples;
+    const armies = result.timeline.unitMeta.map((meta) => meta.armyId);
+    const step = Math.max(1, Math.ceil(samples.length / 240));
+    const points: Array<{ time: number; a: number; b: number }> = [];
+    for (let sampleIndex = 0; sampleIndex < samples.length; sampleIndex += step) {
+      const sample = samples[sampleIndex]!;
+      let a = 0;
+      let b = 0;
+      for (let unitIndex = 0; unitIndex < armies.length; unitIndex += 1) {
+        const offset = unitIndex * TIMELINE_STRIDE;
+        const healthCode = sample.unitState[offset + 6] ?? 0;
+        const moraleCode = sample.unitState[offset + 7] ?? 0;
+        if (healthCode <= 2 && moraleCode !== 2) {
+          if (armies[unitIndex] === "A") {
+            a += 1;
+          } else {
+            b += 1;
+          }
+        }
+      }
+      points.push({ time: sample.time, a, b });
+    }
+    const lastSample = samples[samples.length - 1];
+    if (lastSample && points[points.length - 1]?.time !== lastSample.time) {
+      let a = 0;
+      let b = 0;
+      for (let unitIndex = 0; unitIndex < armies.length; unitIndex += 1) {
+        const offset = unitIndex * TIMELINE_STRIDE;
+        const healthCode = lastSample.unitState[offset + 6] ?? 0;
+        const moraleCode = lastSample.unitState[offset + 7] ?? 0;
+        if (healthCode <= 2 && moraleCode !== 2) {
+          if (armies[unitIndex] === "A") {
+            a += 1;
+          } else {
+            b += 1;
+          }
+        }
+      }
+      points.push({ time: lastSample.time, a, b });
+    }
+    const maxCount = Math.max(1, ...points.map((point) => Math.max(point.a, point.b)));
+    const duration = Math.max(0.1, result.timeline.duration);
+    const toPath = (key: "a" | "b"): string =>
+      points
+        .map((point, index) => {
+          const x = (point.time / duration) * CHART_WIDTH;
+          const y =
+            CHART_HEIGHT - CHART_PAD_Y - (point[key] / maxCount) * (CHART_HEIGHT - CHART_PAD_Y * 2);
+          return `${index === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+        })
+        .join(" ");
+    return { pathA: toPath("a"), pathB: toPath("b"), maxCount };
+  }, [result]);
+
+  return (
+    <div className="strength-chart">
+      <div className="strength-chart-legend">
+        <span className="legend-army-a">Army A</span>
+        <span className="legend-army-b">Army B</span>
+        <span className="legend-max">Peak {chart.maxCount} fighting units</span>
+      </div>
+      <svg
+        aria-label="Fighting strength of both armies over the course of the battle"
+        preserveAspectRatio="none"
+        role="img"
+        viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
+      >
+        <line
+          className="chart-baseline"
+          x1={0}
+          x2={CHART_WIDTH}
+          y1={CHART_HEIGHT - CHART_PAD_Y}
+          y2={CHART_HEIGHT - CHART_PAD_Y}
+        />
+        <path className="chart-line-a" d={chart.pathA} />
+        <path className="chart-line-b" d={chart.pathB} />
+      </svg>
+      <div className="strength-chart-axis">
+        <span>{formatTime(0)}</span>
+        <span>{formatTime(result.timeline.duration)}</span>
+      </div>
+    </div>
   );
 };
 
@@ -1444,7 +1687,15 @@ const ReportScreen = ({
               <span>Routed</span>
               <strong>{result.report.totalRouted}</strong>
             </div>
+            <div>
+              <span>Downed</span>
+              <strong>{result.report.armies.A.downed + result.report.armies.B.downed}</strong>
+            </div>
           </div>
+        </article>
+        <article className="panel wide">
+          <h2>Fighting strength over time</h2>
+          <StrengthChart result={result} />
         </article>
         <article className="panel">
           <h2>Run details</h2>

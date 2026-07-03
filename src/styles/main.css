@@ -1699,6 +1699,192 @@ dd {
   gap: 0.5rem;
 }
 
+.unit-stat-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.9rem;
+  border-top: 1px solid var(--divider);
+  padding-top: 0.5rem;
+}
+
+.unit-stat-strip span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.32rem;
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.unit-stat-strip em {
+  color: var(--subtle);
+  font-size: 0.62rem;
+  font-style: normal;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.timeline-track {
+  position: relative;
+}
+
+.timeline-markers {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  height: 0.3rem;
+  margin-top: 0.1rem;
+  pointer-events: none;
+}
+
+.timeline-marker {
+  position: absolute;
+  top: 0;
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  transform: translateX(-1px);
+}
+
+.timeline-marker.marker-a {
+  background: var(--army-a);
+  opacity: 0.55;
+}
+
+.timeline-marker.marker-b {
+  background: var(--army-b);
+  opacity: 0.55;
+}
+
+.timeline-marker.marker-neutral {
+  background: var(--subtle);
+  opacity: 0.4;
+}
+
+.timeline-marker.marker-rout {
+  background: var(--warning);
+  opacity: 0.7;
+}
+
+.battle-log {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.battle-log .log-entry {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0;
+  border-left: 2px solid var(--line);
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.35;
+  padding: 0.1rem 0 0.1rem 0.55rem;
+}
+
+.battle-log .log-entry.army-a {
+  border-left-color: var(--army-a);
+}
+
+.battle-log .log-entry.army-b {
+  border-left-color: var(--army-b);
+}
+
+.battle-log .log-time {
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.battlefield-substat {
+  color: var(--warning);
+  font-size: 0.6rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+}
+
+.strength-chart {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.strength-chart svg {
+  width: 100%;
+  height: 9.5rem;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+}
+
+.strength-chart .chart-baseline {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.strength-chart .chart-line-a {
+  fill: none;
+  stroke: var(--army-a);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.strength-chart .chart-line-b {
+  fill: none;
+  stroke: var(--army-b);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.strength-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.strength-chart-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.strength-chart-legend .legend-army-a::before,
+.strength-chart-legend .legend-army-b::before {
+  content: "";
+  width: 0.65rem;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.strength-chart-legend .legend-army-a::before {
+  background: var(--army-a);
+}
+
+.strength-chart-legend .legend-army-b::before {
+  background: var(--army-b);
+}
+
+.strength-chart-legend .legend-max {
+  margin-left: auto;
+  color: var(--subtle);
+}
+
+.strength-chart-axis {
+  display: flex;
+  justify-content: space-between;
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 1150px) {
   .app-header {
     grid-template-columns: minmax(0, 1fr) auto;

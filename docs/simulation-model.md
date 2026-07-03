@@ -16,9 +16,9 @@ The simulator is an evidence-informed abstraction for ridiculous what-if battles
 Health, morale, and bleeding are independent dimensions.
 
 - Dead and downed units cannot move or attack.
-- Routing units are alive but combat ineffective.
+- Routing units are alive but combat ineffective. They flee toward their own edge of the field and can rally if left alone long enough.
 - Combat Androids use the `no_morale` trait and do not rout.
-- Downed units can later bleed out.
+- Lethal damage does not always kill outright. Unless the hit is catastrophic (heavy overkill, explosion, trampling, or a critical head wound), the target may instead go down. Downed units may stabilize, or bleed out on a timer set by their bleeding severity (severe ~10 s, light ~32 s).
 
 ## Stats
 
@@ -63,9 +63,15 @@ Weapons with magazines track remaining ammunition, magazine state, reload time, 
 
 Wounds can affect head, torso, left arm, right arm, left leg, or right leg. Torso and critical wounds can cause bleeding. Severe bleeding can kill downed units.
 
+## Stamina
+
+Stamina drains while charging, fighting in melee, routing, and (slowly) advancing; it recovers while firing, reloading, or holding position. Low stamina slows movement (down to 72 % speed) and weakens melee damage (down to 75 %). Leg wounds also cost stamina.
+
 ## Morale and Formations
 
-Morale falls from damage, suppression, nearby fear, and formation breaks. Cohesive formations improve morale and defense until enough casualties or cohesion loss breaks them. Routed units flee away from enemy concentration and count as combat ineffective.
+Morale falls from damage, suppression, nearby fear, formation breaks, and watching nearby allies die or rout. Casualty shock scales with how mauled the observer's own squad already is, so decimated squads break progressively faster. Cohesive formations improve morale and defense until enough casualties or cohesion loss breaks them.
+
+A unit routs when its morale falls to its break threshold (8 for fearless units, 24 for animals, 18 otherwise). Rampage-trait units charge instead of routing. Routed units flee away from enemy concentration, count as combat ineffective, and are deprioritized as targets. A routed unit left unpressured for about ten seconds recovers morale and can rally back into the fight. If 65 % of an army's morale-capable units are routing at once, the army registers a morale collapse.
 
 ## Terrain
 
@@ -78,4 +84,4 @@ Line of sight is a deterministic simplified obstacle check rather than physical 
 
 ## Outcome Rules
 
-An army loses when it has no combat-effective units. Mutual elimination in the same tick is a draw. If neither army can affect the other, or the maximum duration is reached, the result is a stalemate.
+An army loses when it has no combat-effective units: every survivor is dead, downed, or routing. Mutual elimination in the same tick is a draw, and both armies losing combat effectiveness in the same tick is also a draw. If neither army can affect the other, or the maximum duration is reached, the result is a stalemate.
