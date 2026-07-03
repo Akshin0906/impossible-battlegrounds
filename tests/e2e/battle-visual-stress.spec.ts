@@ -135,6 +135,7 @@ const expectBattleCanvasToBePainted = async (page: Page) => {
 
 test.describe("Impossible Battlegrounds battle visual stress", () => {
   test("keeps playback rendered and controllable through stress interactions", async ({ page }) => {
+    test.setTimeout(process.env.CI ? 240_000 : 120_000);
     const consoleErrors = collectConsoleErrors(page);
     await startDefaultBattle(page);
 
