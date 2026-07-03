@@ -972,6 +972,7 @@ const BattleCanvas = ({
   registry,
   time,
   developerMode,
+  selectedUnitId,
   onSelectUnit,
   sceneRef,
 }: {
@@ -979,6 +980,7 @@ const BattleCanvas = ({
   registry: ContentRegistry;
   time: number;
   developerMode: boolean;
+  selectedUnitId: string | undefined;
   onSelectUnit: (id: string) => void;
   sceneRef: RefObject<BattleScene | null>;
 }) => {
@@ -1003,6 +1005,9 @@ const BattleCanvas = ({
   useEffect(() => {
     sceneRef.current?.setDeveloperMode(developerMode);
   }, [developerMode, sceneRef]);
+  useEffect(() => {
+    sceneRef.current?.setSelectedUnit(selectedUnitId ?? null);
+  }, [sceneRef, selectedUnitId]);
   return (
     <canvas
       aria-describedby="battle-controls-hint"
@@ -1232,6 +1237,7 @@ const PlaybackScreen = ({
           registry={registry}
           time={time}
           developerMode={developerMode}
+          selectedUnitId={selectedUnitId}
           onSelectUnit={setSelectedUnitId}
           sceneRef={sceneRef}
         />
