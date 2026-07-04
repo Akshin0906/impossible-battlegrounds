@@ -579,6 +579,7 @@ const ArmyPanel = ({
           const unit = registry.unitMap.get(squad.unitTypeId)!;
           const allowedLoadouts = unit.allowedLoadouts.map((id) => registry.loadoutMap.get(id)!);
           const currentLoadout = registry.loadoutMap.get(squad.loadoutId)!;
+          const formationName = registry.formationMap.get(squad.formationId)!.displayName;
           const rowDiagnostics = squadDiagnostics(registry, squad);
           const diagnosticId = `${squad.id}-diagnostics`;
           return (
@@ -628,145 +629,153 @@ const ArmyPanel = ({
                   />
                 </label>
               </div>
-              <div aria-label={`${unit.displayName} base stats`} className="unit-stat-strip">
-                <span>
-                  <em>Health</em>
-                  {unit.baseHealth}
-                </span>
-                <span>
-                  <em>Speed</em>
-                  {unit.speed}
-                </span>
-                <span>
-                  <em>Training</em>
-                  {unit.training}
-                </span>
-                <span>
-                  <em>Morale</em>
-                  {unit.traits.includes("no_morale") ? "—" : unit.baseMorale}
-                </span>
-                <span>
-                  <em>Armor</em>
-                  {Math.round((unit.armor.ballistic + unit.armor.melee) / 2)}
-                </span>
-                <span>
-                  <em>Fear</em>
-                  {unit.fear}
-                </span>
-              </div>
-              <div className="squad-grid">
-                <SelectMenu
-                  invalid={!unit.allowedLoadouts.includes(squad.loadoutId)}
-                  label="Loadout"
-                  value={squad.loadoutId}
-                  options={allowedLoadouts.map((loadout) => ({
-                    value: loadout.id,
-                    label: loadout.displayName,
-                  }))}
-                  onChange={(nextLoadoutId) =>
-                    updateSquad(index, applyLoadout(registry, squad, nextLoadoutId))
-                  }
-                />
-                <SelectMenu
-                  invalid={!unit.allowedFormations.includes(squad.formationId)}
-                  label="Formation"
-                  value={squad.formationId}
-                  options={unit.allowedFormations.map((formationId) => ({
-                    value: formationId,
-                    label: registry.formationMap.get(formationId)!.displayName,
-                  }))}
-                  onChange={(nextFormationId) =>
-                    updateSquad(index, { ...squad, formationId: nextFormationId })
-                  }
-                />
-              </div>
-              <div className="toggle-strip" aria-label="Loadout modifiers">
-                {Object.entries(currentLoadout.toggles).map(([key, value]) => {
-                  if (typeof value === "boolean") {
+              <details className="squad-details">
+                <summary>
+                  <span>Loadout and tactics</span>
+                  <strong>
+                    {currentLoadout.displayName} / {formationName}
+                  </strong>
+                </summary>
+                <div aria-label={`${unit.displayName} base stats`} className="unit-stat-strip">
+                  <span>
+                    <em>Health</em>
+                    {unit.baseHealth}
+                  </span>
+                  <span>
+                    <em>Speed</em>
+                    {unit.speed}
+                  </span>
+                  <span>
+                    <em>Training</em>
+                    {unit.training}
+                  </span>
+                  <span>
+                    <em>Morale</em>
+                    {unit.traits.includes("no_morale") ? "—" : unit.baseMorale}
+                  </span>
+                  <span>
+                    <em>Armor</em>
+                    {Math.round((unit.armor.ballistic + unit.armor.melee) / 2)}
+                  </span>
+                  <span>
+                    <em>Fear</em>
+                    {unit.fear}
+                  </span>
+                </div>
+                <div className="squad-grid">
+                  <SelectMenu
+                    invalid={!unit.allowedLoadouts.includes(squad.loadoutId)}
+                    label="Loadout"
+                    value={squad.loadoutId}
+                    options={allowedLoadouts.map((loadout) => ({
+                      value: loadout.id,
+                      label: loadout.displayName,
+                    }))}
+                    onChange={(nextLoadoutId) =>
+                      updateSquad(index, applyLoadout(registry, squad, nextLoadoutId))
+                    }
+                  />
+                  <SelectMenu
+                    invalid={!unit.allowedFormations.includes(squad.formationId)}
+                    label="Formation"
+                    value={squad.formationId}
+                    options={unit.allowedFormations.map((formationId) => ({
+                      value: formationId,
+                      label: registry.formationMap.get(formationId)!.displayName,
+                    }))}
+                    onChange={(nextFormationId) =>
+                      updateSquad(index, { ...squad, formationId: nextFormationId })
+                    }
+                  />
+                </div>
+                <div className="toggle-strip" aria-label="Loadout modifiers">
+                  {Object.entries(currentLoadout.toggles).map(([key, value]) => {
+                    if (typeof value === "boolean") {
+                      return (
+                        <label className="check" key={key}>
+                          <input
+                            type="checkbox"
+                            checked={squad.toggles[key] === true}
+                            onChange={(event) =>
+                              updateSquad(index, {
+                                ...squad,
+                                toggles: { ...squad.toggles, [key]: event.target.checked },
+                              })
+                            }
+                          />
+                          <span>{key}</span>
+                        </label>
+                      );
+                    }
+                    const options = currentLoadout.toggleOptions?.[key] ?? [value];
+                    const selectedToggleValue =
+                      typeof squad.toggles[key] === "string" ? squad.toggles[key] : value;
                     return (
-                      <label className="check" key={key}>
-                        <input
-                          type="checkbox"
-                          checked={squad.toggles[key] === true}
-                          onChange={(event) =>
-                            updateSquad(index, {
-                              ...squad,
-                              toggles: { ...squad.toggles, [key]: event.target.checked },
-                            })
-                          }
-                        />
-                        <span>{key}</span>
-                      </label>
+                      <SelectMenu
+                        compact
+                        key={key}
+                        label={key}
+                        value={selectedToggleValue}
+                        options={options.map((option) => ({ value: option, label: option }))}
+                        onChange={(nextToggleValue) =>
+                          updateSquad(index, {
+                            ...squad,
+                            toggles: { ...squad.toggles, [key]: nextToggleValue },
+                          })
+                        }
+                      />
                     );
-                  }
-                  const options = currentLoadout.toggleOptions?.[key] ?? [value];
-                  const selectedToggleValue =
-                    typeof squad.toggles[key] === "string" ? squad.toggles[key] : value;
-                  return (
-                    <SelectMenu
-                      compact
-                      key={key}
-                      label={key}
-                      value={selectedToggleValue}
-                      options={options.map((option) => ({ value: option, label: option }))}
-                      onChange={(nextToggleValue) =>
-                        updateSquad(index, {
-                          ...squad,
-                          toggles: { ...squad.toggles, [key]: nextToggleValue },
-                        })
+                  })}
+                </div>
+                <div
+                  className="role-strip segmented-control"
+                  role="group"
+                  aria-label="Deployment role"
+                >
+                  {Object.entries(roleLabels).map(([role, label]) => (
+                    <button
+                      aria-pressed={squad.deploymentRole === role}
+                      className={squad.deploymentRole === role ? "selected" : ""}
+                      key={role}
+                      type="button"
+                      onClick={() =>
+                        updateSquad(index, { ...squad, deploymentRole: role as DeploymentRole })
                       }
-                    />
-                  );
-                })}
-              </div>
-              <div
-                className="role-strip segmented-control"
-                role="group"
-                aria-label="Deployment role"
-              >
-                {Object.entries(roleLabels).map(([role, label]) => (
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="squad-actions">
                   <button
-                    aria-pressed={squad.deploymentRole === role}
-                    className={squad.deploymentRole === role ? "selected" : ""}
-                    key={role}
+                    aria-label={`Duplicate squad ${index + 1} for Army ${armyId}`}
+                    title="Duplicate squad"
                     type="button"
                     onClick={() =>
-                      updateSquad(index, { ...squad, deploymentRole: role as DeploymentRole })
+                      onChange({
+                        squads: [
+                          ...army.squads,
+                          { ...squad, id: createSquadId(armyId, squad.unitTypeId) },
+                        ],
+                      })
                     }
                   >
-                    {label}
+                    <Copy size={16} />
                   </button>
-                ))}
-              </div>
-              <div className="squad-actions">
-                <button
-                  aria-label={`Duplicate squad ${index + 1} for Army ${armyId}`}
-                  title="Duplicate squad"
-                  type="button"
-                  onClick={() =>
-                    onChange({
-                      squads: [
-                        ...army.squads,
-                        { ...squad, id: createSquadId(armyId, squad.unitTypeId) },
-                      ],
-                    })
-                  }
-                >
-                  <Copy size={16} />
-                </button>
-                <button
-                  aria-label={`Remove squad ${index + 1} from Army ${armyId}`}
-                  title="Remove squad"
-                  type="button"
-                  onClick={() =>
-                    onChange({
-                      squads: army.squads.filter((_, squadIndex) => squadIndex !== index),
-                    })
-                  }
-                >
-                  <Trash2 size={16} />
-                </button>
-              </div>
+                  <button
+                    aria-label={`Remove squad ${index + 1} from Army ${armyId}`}
+                    title="Remove squad"
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        squads: army.squads.filter((_, squadIndex) => squadIndex !== index),
+                      })
+                    }
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
+              </details>
               <DiagnosticsList compact diagnostics={rowDiagnostics} id={diagnosticId} />
             </article>
           );
@@ -806,7 +815,7 @@ const SetupScreen = ({
             Setup
           </p>
           <h1>Battle setup</h1>
-          <p>Choose two armies, tune the scenario, then run the deterministic battle.</p>
+          <p>Pick armies, terrain, distance, and seed.</p>
         </div>
         <div className="setup-header-actions">
           <button className="secondary" type="button" onClick={onBackToTitle}>
@@ -819,25 +828,11 @@ const SetupScreen = ({
           </div>
         </div>
       </header>
-      <div className="armies-grid">
-        <ArmyPanel
-          registry={registry}
-          armyId="A"
-          army={setup.armyA}
-          onChange={(armyA) => setSetup({ ...setup, armyA })}
-        />
-        <ArmyPanel
-          registry={registry}
-          armyId="B"
-          army={setup.armyB}
-          onChange={(armyB) => setSetup({ ...setup, armyB })}
-        />
-      </div>
       <section className="panel setup-controls command-panel">
         <div className="setup-controls-header">
           <div>
             <p className="eyebrow">Scenario</p>
-            <h2>Mission parameters</h2>
+            <h2>Run setup</h2>
           </div>
           <strong className="odds-pill">{odds}</strong>
         </div>
@@ -895,6 +890,20 @@ const SetupScreen = ({
           Start battle
         </button>
       </section>
+      <div className="armies-grid">
+        <ArmyPanel
+          registry={registry}
+          armyId="A"
+          army={setup.armyA}
+          onChange={(armyA) => setSetup({ ...setup, armyA })}
+        />
+        <ArmyPanel
+          registry={registry}
+          armyId="B"
+          army={setup.armyB}
+          onChange={(armyB) => setSetup({ ...setup, armyB })}
+        />
+      </div>
     </main>
   );
 };
@@ -1643,11 +1652,9 @@ const ReportScreen = ({
     <main className="report-layout">
       <header className="app-header report-header command-header">
         <div>
-          <p className="eyebrow">Battle complete</p>
-          <h1>Battle report</h1>
-          <p>
-            {outcomeLabel}: {result.outcome.reason}
-          </p>
+          <p className="eyebrow">Battle report</p>
+          <h1>{outcomeLabel}</h1>
+          <p>{result.outcome.reason}</p>
         </div>
         <div className="report-actions">
           <button className="secondary" type="button" onClick={onReplay}>
@@ -1668,13 +1675,14 @@ const ReportScreen = ({
       <section aria-label="Battle report sections" className="report-grid">
         <article className="panel report-hero wide">
           <div>
-            <p className="eyebrow">Outcome</p>
-            <h2>{outcomeLabel}</h2>
-            <p>{result.outcome.reason}</p>
+            <p className="eyebrow">At a glance</p>
+            <h2>
+              {result.report.totalSurvivors} / {result.report.totalStartingUnits} survived
+            </h2>
           </div>
           <div className="stat-grid">
             <div>
-              <span>Total units</span>
+              <span>Units</span>
               <strong>{result.report.totalStartingUnits}</strong>
             </div>
             <div>
@@ -1700,11 +1708,11 @@ const ReportScreen = ({
           </div>
         </article>
         <article className="panel wide">
-          <h2>Fighting strength over time</h2>
+          <h2>Strength over time</h2>
           <StrengthChart result={result} />
         </article>
-        <article className="panel">
-          <h2>Run details</h2>
+        <details className="panel report-details">
+          <summary>Run details</summary>
           <dl className="report-definition-list">
             <dt>Duration</dt>
             <dd>{formatTime(result.report.duration)}</dd>
@@ -1721,9 +1729,12 @@ const ReportScreen = ({
             <dt>Content version</dt>
             <dd className="mono-value">{result.report.contentVersion}</dd>
           </dl>
-        </article>
+        </details>
         {(["A", "B"] as const).map((armyId) => {
           const army = result.report.armies[armyId];
+          const casualtyEntries = Object.entries(army.casualtiesByCause).filter(
+            ([, count]) => count > 0,
+          );
           return (
             <article className={`panel army-report army-${armyId.toLowerCase()}`} key={armyId}>
               <h2>Army {armyId}</h2>
@@ -1733,7 +1744,7 @@ const ReportScreen = ({
                   <strong>{army.startingUnits}</strong>
                 </div>
                 <div>
-                  <span>Survive</span>
+                  <span>Alive</span>
                   <strong>{army.survivors}</strong>
                 </div>
                 <div>
@@ -1754,19 +1765,23 @@ const ReportScreen = ({
                 </div>
               </div>
               <h3>Losses by cause</h3>
-              <ul className="compact-list">
-                {Object.entries(army.casualtiesByCause).map(([cause, count]) => (
-                  <li key={cause}>
-                    <span>{DAMAGE_CAUSE_LABEL[cause as keyof typeof DAMAGE_CAUSE_LABEL]}</span>
-                    <strong>{count}</strong>
-                  </li>
-                ))}
-              </ul>
+              {casualtyEntries.length === 0 ? (
+                <p className="empty-note">No losses recorded.</p>
+              ) : (
+                <ul className="compact-list">
+                  {casualtyEntries.map(([cause, count]) => (
+                    <li key={cause}>
+                      <span>{DAMAGE_CAUSE_LABEL[cause as keyof typeof DAMAGE_CAUSE_LABEL]}</span>
+                      <strong>{count}</strong>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </article>
           );
         })}
         <article className="panel wide">
-          <h2>Key contributing factors</h2>
+          <h2>Key factors</h2>
           <ul className="factor-list">
             {result.report.keyFactors.map((factor) => (
               <li key={factor.label}>
@@ -1778,8 +1793,8 @@ const ReportScreen = ({
             ))}
           </ul>
         </article>
-        <article className="panel wide">
-          <h2>Final carried ammunition</h2>
+        <details className="panel report-details wide">
+          <summary>Final carried ammunition</summary>
           <div className="ammo-grid">
             {(["A", "B"] as const).map((armyId) => (
               <div className={`ammo-column army-${armyId.toLowerCase()}`} key={armyId}>
@@ -1809,9 +1824,9 @@ const ReportScreen = ({
               </div>
             ))}
           </div>
-        </article>
-        <article className="panel">
-          <h2>Morale</h2>
+        </details>
+        <details className="panel report-details">
+          <summary>Morale</summary>
           <dl className="report-definition-list">
             <dt>Units routed</dt>
             <dd>{result.report.morale.unitsRouted}</dd>
@@ -1834,9 +1849,9 @@ const ReportScreen = ({
                 : "None"}
             </dd>
           </dl>
-        </article>
-        <article className="panel">
-          <h2>Model metrics</h2>
+        </details>
+        <details className="panel report-details">
+          <summary>Model metrics</summary>
           <dl className="metric-list">
             {Object.entries(result.report.metrics).map(([key, value]) => (
               <div className="metric-row" key={key}>
@@ -1845,7 +1860,7 @@ const ReportScreen = ({
               </div>
             ))}
           </dl>
-        </article>
+        </details>
         {result.warnings.length > 0 && (
           <article className="panel wide">
             <h2>Runtime warnings</h2>
