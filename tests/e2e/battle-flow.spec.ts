@@ -25,6 +25,14 @@ const startDefaultBattle = async (page: Page) => {
   await expect(page.getByLabel("3D battle playback")).toBeVisible({ timeout: 60_000 });
 };
 
+const openRunDetails = async (page: Page) => {
+  await page
+    .locator("details.report-details")
+    .filter({ hasText: "Run details" })
+    .locator("summary")
+    .click();
+};
+
 test.describe("Impossible Battlegrounds user flow", () => {
   test("runs setup to playback to report without winner leakage", async ({ page }) => {
     const consoleErrors = collectConsoleErrors(page);
@@ -36,9 +44,10 @@ test.describe("Impossible Battlegrounds user flow", () => {
     await expect(page.getByText(/Unit inspection/i)).toBeVisible();
 
     await page.getByRole("button", { name: /Skip to report/i }).click();
-    await expect(page.getByRole("heading", { name: "Battle report" })).toBeVisible();
+    await expect(page.locator(".report-header h1")).toContainText(/victory|draw/i);
+    await openRunDetails(page);
     await expect(page.getByText(DEFAULT_RESULT_HASH)).toBeVisible();
-    await expect(page.getByText(/Key contributing factors/i)).toBeVisible();
+    await expect(page.getByText(/Key factors/i)).toBeVisible();
     await expect(page.getByText(/Projectile fire/i).first()).toBeVisible();
     expect(consoleErrors).toEqual([]);
   });
@@ -46,6 +55,7 @@ test.describe("Impossible Battlegrounds user flow", () => {
   test("matches the fixed determinism hash in browser", async ({ page }) => {
     await startDefaultBattle(page);
     await page.getByRole("button", { name: /Skip to report/i }).click();
+    await openRunDetails(page);
     await expect(page.getByText(DEFAULT_RESULT_HASH)).toBeVisible();
   });
 
