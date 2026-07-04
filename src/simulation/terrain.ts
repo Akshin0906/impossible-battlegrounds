@@ -47,20 +47,66 @@ const randomPosition = (
   terrain: TerrainDefinition,
   rng: ReturnType<typeof createRng>,
   margin: number,
-): Vec3 => ({
-  x: quantize(rng.intInclusive(-terrain.size.x / 2 + margin, terrain.size.x / 2 - margin), 0.01),
-  y: 0,
-  z: quantize(rng.intInclusive(-terrain.size.z / 2 + margin, terrain.size.z / 2 - margin), 0.01),
-});
+): Vec3 => {
+  const x = quantize(
+    rng.intInclusive(-terrain.size.x / 2 + margin, terrain.size.x / 2 - margin),
+    0.01,
+  );
+  const z = quantize(
+    rng.intInclusive(-terrain.size.z / 2 + margin, terrain.size.z / 2 - margin),
+    0.01,
+  );
+  return { x, y: terrainHeightAt(terrain, x, z), z };
+};
+
+const fade = (t: number): number => t * t * (3 - 2 * t);
+
+const clamp01 = (value: number): number => (value < 0 ? 0 : value > 1 ? 1 : value);
+
+// Integer lattice hash built on Math.imul/bitwise ops only, so heights stay
+// bit-identical across JS engines (Math.sin/cos give no such guarantee).
+const latticeHash = (ix: number, iz: number, seed: number): number => {
+  let h = Math.imul(ix, 0x27d4eb2d) ^ Math.imul(iz, 0x165667b1) ^ Math.imul(seed, 0x9e3779b1);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return (((h ^ (h >>> 16)) >>> 0) / 4294967295) * 2 - 1;
+};
+
+export const terrainNoise2D = (x: number, z: number, wavelength: number, seed: number): number => {
+  const sx = x / wavelength;
+  const sz = z / wavelength;
+  const x0 = Math.floor(sx);
+  const z0 = Math.floor(sz);
+  const tx = fade(sx - x0);
+  const tz = fade(sz - z0);
+  const v00 = latticeHash(x0, z0, seed);
+  const v10 = latticeHash(x0 + 1, z0, seed);
+  const v01 = latticeHash(x0, z0 + 1, seed);
+  const v11 = latticeHash(x0 + 1, z0 + 1, seed);
+  const top = v00 + (v10 - v00) * tx;
+  const bottom = v01 + (v11 - v01) * tx;
+  return top + (bottom - top) * tz;
+};
+
+// Relief flattens to zero near the battlefield boundary so routed units exit
+// over level ground and the field meets the surrounding apron seamlessly.
+const EDGE_FLAT_MARGIN = 52;
 
 export const terrainHeightAt = (terrain: TerrainDefinition, x: number, z: number): number => {
-  if (terrain.id !== "rocky_hills") {
+  if (terrain.id === "urban_blocks") {
     return 0;
   }
-  const bandX = Math.round((x + terrain.size.x / 2) / 24);
-  const bandZ = Math.round((z + terrain.size.z / 2) / 18);
-  const ridge = ((bandX * 17 + bandZ * 31) % 9) - 4;
-  return quantize(ridge * terrain.elevationModifier, 0.05);
+  const relief =
+    terrain.id === "rocky_hills"
+      ? terrainNoise2D(x, z, 86, 7) * 4.2 +
+        terrainNoise2D(x, z, 33, 19) * 1.6 +
+        terrainNoise2D(x, z, 13, 41) * 0.45
+      : terrain.id === "forest"
+        ? terrainNoise2D(x, z, 72, 11) * 2.1 + terrainNoise2D(x, z, 27, 29) * 0.65
+        : terrainNoise2D(x, z, 94, 3) * 1.7 + terrainNoise2D(x, z, 31, 17) * 0.5;
+  const edgeX = fade(clamp01((terrain.size.x / 2 - Math.abs(x)) / EDGE_FLAT_MARGIN));
+  const edgeZ = fade(clamp01((terrain.size.z / 2 - Math.abs(z)) / EDGE_FLAT_MARGIN));
+  return quantize(relief * edgeX * edgeZ, 0.05);
 };
 
 export const generateRuntimeTerrain = (
@@ -142,7 +188,7 @@ export const generateRuntimeTerrain = (
       const obstacle: TerrainObstacle = {
         id: `rock-${index}`,
         kind: "rock",
-        position: { ...position, y: terrainHeightAt(definition, position.x, position.z) },
+        position,
         size: {
           x: rng.intInclusive(24, 58) / 10,
           y: rng.intInclusive(16, 45) / 10,

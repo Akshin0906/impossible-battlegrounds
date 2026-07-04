@@ -36,8 +36,8 @@ const REQUIRED_UNIT_IDS = [
 const REQUIRED_TERRAIN_IDS = ["open_field", "forest", "urban_blocks", "rocky_hills"] as const;
 
 const EXPECTED_RESULT_HASHES = {
-  infantryVsWolvesAlpha: "0554de30",
-  infantryVsWolvesBeta: "3f432e1a",
+  infantryVsWolvesAlpha: "563a2091",
+  infantryVsWolvesBeta: "5b87f4e4",
   androidVsBears: "acf9da5f",
 } as const;
 

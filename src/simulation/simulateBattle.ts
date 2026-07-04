@@ -130,6 +130,7 @@ type SimulationMetrics = {
   firstRout?: { squadId: string; time: number };
   routAlertEmitted: Partial<Record<ArmyId, boolean>>;
   armyCollapse: Partial<Record<ArmyId, { armyId: ArmyId; time: number }>>;
+  armyAttrition: Record<ArmyId, number>;
 };
 
 type RngStreams = ReturnType<typeof createRngStreams>;
@@ -161,6 +162,7 @@ const createMetrics = (): SimulationMetrics => ({
   ammo: new Map(),
   routAlertEmitted: {},
   armyCollapse: {},
+  armyAttrition: { A: 0, B: 0 },
 });
 
 const metricKey = (armyId: ArmyId, weaponId: string): string => `${armyId}:${weaponId}`;
@@ -862,6 +864,10 @@ const pickWoundLocation = (rng: DeterministicRng): WoundLocation => {
 const routThresholdFor = (unit: SimUnit): number =>
   unit.aiProfile.moraleStyle === "fearless" ? 8 : unit.aiProfile.moraleStyle === "animal" ? 24 : 18;
 
+// Individual morale failure only becomes a rout once this fraction of the
+// unit's army is dead or downed; until then broken units hold as "shaken".
+const ARMY_SHATTER_ATTRITION = 0.7;
+
 const applyMoraleLoss = (
   unit: SimUnit,
   amount: number,
@@ -906,6 +912,15 @@ const applyMoraleLoss = (
         message: `${unit.definition.displayName} rampaged under morale pressure.`,
       });
     }
+    return;
+  }
+  if (
+    unit.morale <= routeThreshold &&
+    unit.moraleState !== "routing" &&
+    metrics.armyAttrition[unit.armyId] < ARMY_SHATTER_ATTRITION
+  ) {
+    unit.morale = Math.max(unit.morale, quantize(routeThreshold + 0.5, 0.01));
+    unit.moraleState = "shaken";
     return;
   }
   if (unit.morale <= routeThreshold && unit.moraleState !== "routing") {
@@ -2198,6 +2213,23 @@ const buildReport = (
   };
 };
 
+const updateArmyAttrition = (units: SimUnit[], metrics: SimulationMetrics): void => {
+  for (const armyId of ["A", "B"] as const) {
+    let total = 0;
+    let effective = 0;
+    for (const unit of units) {
+      if (unit.armyId !== armyId) {
+        continue;
+      }
+      total += 1;
+      if (isCombatEffective(unit)) {
+        effective += 1;
+      }
+    }
+    metrics.armyAttrition[armyId] = total === 0 ? 1 : quantize(1 - effective / total, 0.0001);
+  }
+};
+
 const updateArmyCollapse = (
   units: SimUnit[],
   time: number,
@@ -2251,6 +2283,7 @@ export const simulateBattle = (
     const time = quantize(tick * TICK_SECONDS, 0.01);
     finalTick = tick;
     const stableUnits = [...units].sort((a, b) => a.index - b.index);
+    updateArmyAttrition(stableUnits, metrics);
     const tickStartEffective = new Set(
       stableUnits.filter(isCombatEffective).map((unit) => unit.id),
     );

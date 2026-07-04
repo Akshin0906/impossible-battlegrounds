@@ -283,15 +283,17 @@ const rangeReportDraft = (): BattleSetupDraft => ({
   },
 });
 
-const moraleCollapseAlerts = (result: BattleResult): Array<{ armyId: ArmyId; time: number }> =>
-  result.timeline.events
-    .filter(
-      (event) =>
-        event.type === "major_alert" &&
-        event.message?.includes("morale collapse") &&
-        event.armyId !== undefined,
-    )
-    .map((event) => ({ armyId: event.armyId!, time: event.time }));
+const armyShatterDraft = (): BattleSetupDraft => ({
+  seed: "flee-check",
+  terrainId: "open_field",
+  startingDistance: 120,
+  armyA: {
+    squads: [infantrySquad("A-infantry", { count: 24, toggles: { extraAmmo: true } })],
+  },
+  armyB: {
+    squads: [wolfSquad("B-wolves", 120)],
+  },
+});
 
 describe("red-team simulation regressions", () => {
   it("applies per-squad loadout toggles to runtime weapon capacity", () => {
@@ -335,17 +337,43 @@ describe("red-team simulation regressions", () => {
     expect(new Set(deathEvents.map((event) => event.time)).size).toBe(1);
   });
 
-  it("lets sustained morale pressure end fights through routs instead of annihilation", () => {
+  it("keeps a mostly intact army fighting under sustained morale pressure", () => {
     const result = runBattle(moraleCollapseDraft(), moraleCollapseRegistry());
     const routEvents = result.timeline.events.filter((event) => event.type === "rout");
 
-    expect(result.outcome.kind).toBe("army_a_victory");
+    expect(result.outcome.kind).toBe("army_b_victory");
+    expect(routEvents).toEqual([]);
+    expect(result.report.morale.firstRout).toBeUndefined();
+    expect(result.report.totalRouted).toBe(0);
+  });
+
+  it("only lets units rout once their army is nearly wiped out", () => {
+    const result = runBattle(armyShatterDraft());
+    const routEvents = result.timeline.events.filter((event) => event.type === "rout");
+
     expect(routEvents.length).toBeGreaterThan(0);
     expect(result.report.morale.firstRout).toBeDefined();
-    expect(result.report.morale.unitsRouted).toBe(result.report.totalRouted);
-    expect(result.report.armies.B.routed).toBe(result.report.totalRouted);
-    if (moraleCollapseAlerts(result).length > 0) {
-      expect(result.report.morale.armyCollapses.length).toBeGreaterThan(0);
+
+    const initialCounts: Record<ArmyId, number> = { A: 24, B: 120 };
+    const armyByUnitId = new Map(result.finalUnits.map((unit) => [unit.id, unit.armyId]));
+    const firstIneffectiveAt = new Map<string, number>();
+    for (const event of result.timeline.events) {
+      if (
+        (event.type === "death" || event.type === "unit_down") &&
+        event.targetUnitId &&
+        !firstIneffectiveAt.has(event.targetUnitId)
+      ) {
+        firstIneffectiveAt.set(event.targetUnitId, event.time);
+      }
+    }
+    for (const rout of routEvents) {
+      let ineffective = 0;
+      for (const [unitId, time] of firstIneffectiveAt) {
+        if (armyByUnitId.get(unitId) === rout.armyId && time < rout.time) {
+          ineffective += 1;
+        }
+      }
+      expect(ineffective / initialCounts[rout.armyId!]).toBeGreaterThanOrEqual(0.7);
     }
   });
 

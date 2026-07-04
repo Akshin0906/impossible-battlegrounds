@@ -71,14 +71,16 @@ Stamina drains while charging, fighting in melee, routing, and (slowly) advancin
 
 Morale falls from damage, suppression, nearby fear, formation breaks, and watching nearby allies die or rout. Casualty shock scales with how mauled the observer's own squad already is, so decimated squads break progressively faster. Cohesive formations improve morale and defense until enough casualties or cohesion loss breaks them.
 
-A unit routs when its morale falls to its break threshold (8 for fearless units, 24 for animals, 18 otherwise). Rampage-trait units charge instead of routing. Routed units flee away from enemy concentration, count as combat ineffective, and are deprioritized as targets. A routed unit left unpressured for about ten seconds recovers morale and can rally back into the fight. If 65 % of an army's morale-capable units are routing at once, the army registers a morale collapse.
+A unit routs when its morale falls to its break threshold (8 for fearless units, 24 for animals, 18 otherwise), but only once its army has been nearly wiped out: while less than 70 % of the army is dead or downed, broken units hold the line as "shaken" instead of fleeing. Rampage-trait units charge instead of routing. Routed units flee away from enemy concentration, count as combat ineffective, and are deprioritized as targets. A routed unit left unpressured for about ten seconds recovers morale and can rally back into the fight. If 65 % of an army's morale-capable units are routing at once, the army registers a morale collapse.
 
 ## Terrain
 
-- Open field: sparse cover, long sight lines.
-- Forest: tree blockers, movement penalty, reduced visibility.
-- Urban blocks: building blockers, high cover density, close-range sight lines.
-- Rocky hills: rocks, movement penalty, elevation modifiers.
+- Open field: sparse cover, long sight lines, gently rolling ground.
+- Forest: tree blockers, movement penalty, reduced visibility, undulating floor.
+- Urban blocks: building blockers, high cover density, close-range sight lines, flat street grid.
+- Rocky hills: rocks, movement penalty, elevation modifiers, pronounced smooth ridges.
+
+Non-urban terrain height comes from a deterministic integer-lattice value noise (no transcendental functions), so unit elevations are bit-identical across JS engines. Relief fades flat near the battlefield boundary.
 
 Line of sight is a deterministic simplified obstacle check rather than physical projectile collision.
 

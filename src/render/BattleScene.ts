@@ -9,7 +9,7 @@ import type {
   UnitDefinition,
 } from "../domain/battle";
 import type { ContentRegistry } from "../domain/content";
-import { terrainHeightAt } from "../simulation/terrain";
+import { terrainHeightAt, terrainNoise2D } from "../simulation/terrain";
 import { allUnitStatesAt } from "./timelinePlayer";
 
 type SceneOptions = {
@@ -44,6 +44,8 @@ type TerrainTextureSpec = {
   accents: string[];
   bumpBase: string;
   seed: number;
+  horizon: string;
+  haze: string;
 };
 
 type TeamVisualStyle = {
@@ -130,24 +132,32 @@ const terrainTextureSpecs: Record<string, TerrainTextureSpec> = {
     accents: ["#78a84a", "#3f6f2c", "#8b6f35", "#d8c27a"],
     bumpBase: "#9f9f9f",
     seed: 12713,
+    horizon: "#5b7550",
+    haze: "#dbe3cd",
   },
   forest: {
     base: "#24451f",
     accents: ["#376c2a", "#172f18", "#6b4f27", "#8b6b35"],
     bumpBase: "#868686",
     seed: 28349,
+    horizon: "#46653f",
+    haze: "#ccd8c6",
   },
   urban_blocks: {
     base: "#656565",
     accents: ["#4b5563", "#9ca3af", "#27272a", "#d4d4d8"],
     bumpBase: "#949494",
     seed: 39461,
+    horizon: "#5b6068",
+    haze: "#d4d7da",
   },
   rocky_hills: {
     base: "#766f63",
     accents: ["#9a8f7e", "#57534e", "#b6ad9b", "#4b5563"],
     bumpBase: "#8c8c8c",
     seed: 51973,
+    horizon: "#6d675b",
+    haze: "#dcdcd0",
   },
 };
 
@@ -680,27 +690,27 @@ export class BattleScene {
     ground.receiveShadow = true;
     this.scene.add(ground);
 
-    const grid = new THREE.GridHelper(
-      Math.max(terrain.size.x, terrain.size.z),
-      24,
-      "#475569",
-      "#94a3b8",
-    );
-    grid.position.y = 0.08;
-    const gridMaterials: THREE.Material[] = Array.isArray(grid.material)
-      ? grid.material
-      : [grid.material];
-    for (const gridMaterial of gridMaterials) {
-      gridMaterial.transparent = true;
-      gridMaterial.opacity = terrain.id === "urban_blocks" ? 0.12 : 0.08;
-      gridMaterial.depthWrite = false;
-    }
-    this.scene.add(grid);
-
     if (terrain.id === "urban_blocks") {
+      const grid = new THREE.GridHelper(
+        Math.max(terrain.size.x, terrain.size.z),
+        24,
+        "#475569",
+        "#94a3b8",
+      );
+      grid.position.y = 0.08;
+      const gridMaterials: THREE.Material[] = Array.isArray(grid.material)
+        ? grid.material
+        : [grid.material];
+      for (const gridMaterial of gridMaterials) {
+        gridMaterial.transparent = true;
+        gridMaterial.opacity = 0.12;
+        gridMaterial.depthWrite = false;
+      }
+      this.scene.add(grid);
       this.addUrbanRoads(terrain);
     }
 
+    this.addBattlefieldSurroundings(terrain);
     this.addTerrainDressing(terrain);
 
     for (const obstacle of this.result.runtimeTerrain.obstacles) {
@@ -730,24 +740,111 @@ export class BattleScene {
       bumpScale: terrain.id === "rocky_hills" ? 0.48 : terrain.id === "urban_blocks" ? 0.09 : 0.22,
       roughness: terrain.id === "urban_blocks" ? 0.82 : 0.94,
       metalness: 0,
+      vertexColors: true,
     });
   }
 
   private createGroundGeometry(terrain: TerrainDefinition): THREE.PlaneGeometry {
-    const geometry = new THREE.PlaneGeometry(terrain.size.x, terrain.size.z, 64, 64);
-    if (terrain.id !== "rocky_hills") {
-      return geometry;
-    }
-
+    const geometry = new THREE.PlaneGeometry(terrain.size.x, terrain.size.z, 128, 128);
     const positions = geometry.attributes.position as THREE.BufferAttribute;
+    const colors = new Float32Array(positions.count * 3);
     for (let index = 0; index < positions.count; index += 1) {
       const worldX = positions.getX(index);
       const worldZ = -positions.getY(index);
-      positions.setZ(index, terrainHeightAt(terrain, worldX, worldZ));
+      const height = terrainHeightAt(terrain, worldX, worldZ);
+      positions.setZ(index, height);
+      const macroShade =
+        terrainNoise2D(worldX, worldZ, 150, 71) * 0.05 +
+        terrainNoise2D(worldX, worldZ, 47, 83) * 0.035;
+      const shade = THREE.MathUtils.clamp(0.94 + height * 0.02 + macroShade, 0.78, 1.06);
+      colors[index * 3] = shade;
+      colors[index * 3 + 1] = shade;
+      colors[index * 3 + 2] = shade;
     }
     positions.needsUpdate = true;
+    geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
     geometry.computeVertexNormals();
     return geometry;
+  }
+
+  private addBattlefieldSurroundings(terrain: TerrainDefinition): void {
+    const spec = terrainTextureSpecs[terrain.id] ?? terrainTextureSpecs.open_field!;
+    const random = seededRandom(spec.seed + 9241);
+    const maxDimension = Math.max(terrain.size.x, terrain.size.z);
+
+    this.scene.fog = new THREE.Fog(color(spec.haze), maxDimension * 0.72, maxDimension * 2.1);
+
+    // Ring with a hole at the field footprint: battlefield relief fades flat
+    // at its boundary, so a level apron meets it without cutting into valleys.
+    const apronExtent = maxDimension * 2.6;
+    const outer = new THREE.Shape();
+    outer.moveTo(-apronExtent, -apronExtent);
+    outer.lineTo(apronExtent, -apronExtent);
+    outer.lineTo(apronExtent, apronExtent);
+    outer.lineTo(-apronExtent, apronExtent);
+    outer.closePath();
+    const holeHalfX = terrain.size.x / 2 - 0.5;
+    const holeHalfZ = terrain.size.z / 2 - 0.5;
+    const hole = new THREE.Path();
+    hole.moveTo(-holeHalfX, -holeHalfZ);
+    hole.lineTo(holeHalfX, -holeHalfZ);
+    hole.lineTo(holeHalfX, holeHalfZ);
+    hole.lineTo(-holeHalfX, holeHalfZ);
+    hole.closePath();
+    outer.holes.push(hole);
+
+    const apronMap = createBattlefieldTexture(terrain.id, "color");
+    apronMap.repeat.set(1 / 92, 1 / 92);
+    apronMap.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    const apronMaterial = new THREE.MeshStandardMaterial({
+      color: "#c9c9c9",
+      map: apronMap,
+      roughness: 0.98,
+      metalness: 0,
+    });
+    const apron = new THREE.Mesh(new THREE.ShapeGeometry(outer), apronMaterial);
+    apron.rotation.x = -Math.PI / 2;
+    apron.position.y = -0.02;
+    apron.name = "battlefield-apron";
+    apron.receiveShadow = true;
+    this.scene.add(apron);
+
+    const isUrban = terrain.id === "urban_blocks";
+    const count = isUrban ? 44 : 34;
+    const geometry = isUrban
+      ? new THREE.BoxGeometry(1, 1, 1)
+      : new THREE.DodecahedronGeometry(1, 0);
+    const backdrop = new THREE.InstancedMesh(
+      geometry,
+      material(spec.horizon, { roughness: 1 }),
+      count,
+    );
+    backdrop.name = "battlefield-horizon";
+
+    const matrix = new THREE.Matrix4();
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    const rotation = new THREE.Euler();
+    const scale = new THREE.Vector3();
+    for (let index = 0; index < count; index += 1) {
+      const angle = (index / count) * Math.PI * 2 + random() * 0.24;
+      const radiusX = terrain.size.x / 2 + 110 + random() * 240;
+      const radiusZ = terrain.size.z / 2 + 110 + random() * 240;
+      if (isUrban) {
+        scale.set(22 + random() * 34, 16 + random() * 42, 22 + random() * 34);
+        position.set(Math.cos(angle) * radiusX, scale.y * 0.5 - 0.2, Math.sin(angle) * radiusZ);
+        rotation.set(0, random() * Math.PI, 0);
+      } else {
+        scale.set(80 + random() * 130, 8 + random() * 16, 65 + random() * 110);
+        position.set(Math.cos(angle) * radiusX, scale.y * 0.16, Math.sin(angle) * radiusZ);
+        rotation.set(0, random() * Math.PI * 2, 0);
+      }
+      quaternion.setFromEuler(rotation);
+      matrix.compose(position, quaternion, scale);
+      backdrop.setMatrixAt(index, matrix);
+    }
+    backdrop.instanceMatrix.needsUpdate = true;
+    this.scene.add(backdrop);
   }
 
   private addTerrainDressing(terrain: TerrainDefinition): void {
@@ -817,6 +914,61 @@ export class BattleScene {
     }
     dressing.instanceMatrix.needsUpdate = true;
     this.scene.add(dressing);
+
+    const detailCount =
+      terrain.id === "forest"
+        ? 120
+        : terrain.id === "rocky_hills"
+          ? 150
+          : terrain.id === "urban_blocks"
+            ? 48
+            : 170;
+    const detailGeometry =
+      terrain.id === "urban_blocks"
+        ? new THREE.BoxGeometry(1, 1, 1)
+        : terrain.id === "rocky_hills"
+          ? new THREE.DodecahedronGeometry(1, 0)
+          : new THREE.ConeGeometry(0.4, 1, 4);
+    const detailMaterial = material(
+      terrain.id === "urban_blocks"
+        ? "#52525b"
+        : terrain.id === "rocky_hills"
+          ? "#8a8378"
+          : terrain.id === "forest"
+            ? "#2f6b33"
+            : "#7d8f45",
+      { roughness: 0.94, metalness: 0 },
+    );
+    const detail = new THREE.InstancedMesh(detailGeometry, detailMaterial, detailCount);
+    detail.name = "battlefield-detail";
+    detail.receiveShadow = true;
+
+    for (let index = 0; index < detailCount; index += 1) {
+      const x = (random() - 0.5) * terrain.size.x * 0.95;
+      const z = (random() - 0.5) * terrain.size.z * 0.95;
+      const groundY = terrainHeightAt(terrain, x, z);
+      const yaw = random() * Math.PI * 2;
+      if (terrain.id === "urban_blocks") {
+        scale.set(0.5 + random() * 1.1, 0.12 + random() * 0.16, 0.4 + random() * 0.9);
+        position.set(x, groundY + scale.y * 0.5 + 0.05, z);
+        rotation.set(0, yaw, random() * 0.1);
+      } else if (terrain.id === "rocky_hills") {
+        const size = 0.16 + random() * 0.4;
+        scale.set(size * 1.2, size * 0.7, size);
+        position.set(x, groundY + scale.y * 0.4, z);
+        rotation.set(random() * 0.8, yaw, random() * 0.8);
+      } else {
+        const height = terrain.id === "forest" ? 0.5 + random() * 0.7 : 0.3 + random() * 0.5;
+        scale.set(0.5 + random() * 0.7, height, 0.5 + random() * 0.7);
+        position.set(x, groundY + height * 0.42, z);
+        rotation.set(random() * 0.22, yaw, random() * 0.22);
+      }
+      quaternion.setFromEuler(rotation);
+      matrix.compose(position, quaternion, scale);
+      detail.setMatrixAt(index, matrix);
+    }
+    detail.instanceMatrix.needsUpdate = true;
+    this.scene.add(detail);
   }
 
   private addUrbanRoads(terrain: TerrainDefinition): void {
@@ -871,7 +1023,11 @@ export class BattleScene {
       ),
       trunkMaterial,
     );
-    trunk.position.set(obstacle.position.x, obstacle.size.y / 2, obstacle.position.z);
+    trunk.position.set(
+      obstacle.position.x,
+      obstacle.position.y + obstacle.size.y / 2,
+      obstacle.position.z,
+    );
     trunk.name = obstacle.id;
     this.scene.add(trunk);
 
@@ -883,7 +1039,7 @@ export class BattleScene {
       band.rotation.x = Math.PI / 2;
       band.position.set(
         obstacle.position.x,
-        obstacle.size.y * (0.26 + index * 0.19),
+        obstacle.position.y + obstacle.size.y * (0.26 + index * 0.19),
         obstacle.position.z,
       );
       this.scene.add(band);
@@ -896,7 +1052,7 @@ export class BattleScene {
       );
       canopy.position.set(
         obstacle.position.x,
-        obstacle.size.y * (0.72 + layer * 0.16),
+        obstacle.position.y + obstacle.size.y * (0.72 + layer * 0.16),
         obstacle.position.z,
       );
       this.scene.add(canopy);
