@@ -78,4 +78,20 @@ test.describe("Impossible Battlegrounds user flow", () => {
     await expect(page.getByText(/Tick/)).toBeVisible();
     await expect(page.getByText(DEFAULT_RESULT_HASH)).toBeVisible();
   });
+
+  test("stacks the setup header without horizontal overflow on mobile", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Customize setup" }).click();
+    await expect(page.getByRole("heading", { name: "Battle setup" })).toBeVisible();
+
+    const mobileLayout = await page.evaluate(() => ({
+      flexDirection: getComputedStyle(document.querySelector(".setup-header")!).flexDirection,
+      pageWidth: document.documentElement.scrollWidth,
+      viewportWidth: window.innerWidth,
+    }));
+
+    expect(mobileLayout.flexDirection).toBe("column");
+    expect(mobileLayout.pageWidth).toBe(mobileLayout.viewportWidth);
+  });
 });

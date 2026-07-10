@@ -460,6 +460,7 @@ export class BattleScene {
     private readonly options: SceneOptions,
   ) {
     this.developerMode = options.developerMode;
+    this.debugGroup.visible = this.developerMode;
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
@@ -486,6 +487,7 @@ export class BattleScene {
     this.controls.minPolarAngle = Math.PI * 0.16;
     this.controls.maxPolarAngle = Math.PI * 0.48;
     this.controls.target.set(0, 4, 0);
+    this.controls.addEventListener("change", this.handleControlsChange);
     this.scene.add(this.effectGroup);
     this.scene.add(this.debugGroup);
     this.buildEventIndexes();
@@ -495,16 +497,20 @@ export class BattleScene {
     canvas.addEventListener("pointerdown", this.handlePointer);
     canvas.addEventListener("webglcontextlost", this.handleContextLost);
     canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas.parentElement ?? canvas);
     this.resize();
     this.resetCamera();
-    this.animate();
   }
 
   setDeveloperMode(enabled: boolean): void {
+    if (this.developerMode === enabled) {
+      return;
+    }
     this.developerMode = enabled;
     this.debugGroup.visible = enabled;
+    this.requestRender();
   }
 
   setSelectedUnit(unitId: string | null): void {
@@ -513,6 +519,7 @@ export class BattleScene {
     }
     this.selectedUnitId = unitId;
     this.syncUnits(this.currentTime);
+    this.requestRender();
   }
 
   private buildEventIndexes(): void {
@@ -587,11 +594,13 @@ export class BattleScene {
     this.currentTime = time;
     this.syncUnits(time);
     this.syncEffects(time);
+    this.requestRender();
   }
 
   captureScreenshot(): string {
-    if (!this.contextLost) {
-      this.renderer.render(this.scene, this.camera);
+    if (!this.disposed && !this.contextLost) {
+      this.controls.update();
+      this.renderScene();
     }
     return this.canvas.toDataURL("image/png");
   }
@@ -605,6 +614,7 @@ export class BattleScene {
     this.camera.position.set(-distance * 0.36, distance * 0.72, distance * 0.96);
     this.controls.target.set(0, 4, 0);
     this.controls.update();
+    this.requestRender();
   }
 
   dispose(): void {
@@ -617,7 +627,9 @@ export class BattleScene {
     this.canvas.removeEventListener("pointerdown", this.handlePointer);
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
+    document.removeEventListener("visibilitychange", this.handleVisibilityChange);
     this.resizeObserver.disconnect();
+    this.controls.removeEventListener("change", this.handleControlsChange);
     this.controls.dispose();
     this.disposeGpuResources();
     this.scene.clear();
@@ -2480,30 +2492,58 @@ export class BattleScene {
     this.resize();
     this.syncUnits(this.currentTime);
     this.syncEffects(this.currentTime);
-    if (this.animationFrame === 0) {
-      this.animate();
+    this.requestRender();
+  };
+
+  private readonly handleControlsChange = (): void => {
+    this.requestRender();
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      cancelAnimationFrame(this.animationFrame);
+      this.animationFrame = 0;
+      return;
     }
+    this.requestRender();
   };
 
   private resize(): void {
+    if (this.disposed) {
+      return;
+    }
     const parent = this.canvas.parentElement;
     const width = Math.max(320, parent?.clientWidth ?? this.canvas.clientWidth);
     const height = Math.max(280, parent?.clientHeight ?? this.canvas.clientHeight);
     this.renderer.setSize(width, height, false);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    this.requestRender();
   }
 
-  private animate = (): void => {
-    if (this.disposed || this.contextLost) {
-      this.animationFrame = 0;
+  private requestRender(): void {
+    if (this.disposed || this.contextLost || document.hidden || this.animationFrame !== 0) {
       return;
     }
-    this.controls.update();
+    this.animationFrame = requestAnimationFrame(this.renderFrame);
+  }
+
+  private renderFrame = (): void => {
+    this.animationFrame = 0;
+    if (this.disposed || this.contextLost) {
+      return;
+    }
+    const controlsChanged = this.controls.update();
+    this.renderScene();
+    if (controlsChanged) {
+      this.requestRender();
+    }
+  };
+
+  private renderScene(): void {
     this.debugGroup.visible = this.developerMode;
     this.renderer.render(this.scene, this.camera);
-    this.animationFrame = requestAnimationFrame(this.animate);
-  };
+  }
 
   private disposeGpuResources(): void {
     const resources: ResourceTracker = {

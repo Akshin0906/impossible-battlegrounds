@@ -96,7 +96,7 @@ export const unitStateByIndexAt = (
     z: lerp(a.position.z, b.position.z, t),
   };
   return {
-    ...b,
+    ...a,
     position,
     rotationY: lerp(a.rotationY, b.rotationY, t),
     health: lerp(a.health, b.health, t),

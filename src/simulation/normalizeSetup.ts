@@ -3,6 +3,7 @@ import type {
   ArmyId,
   BattleSetupDraft,
   DeploymentRole,
+  LoadoutDefinition,
   NormalizedArmy,
   NormalizedBattleSetup,
   NormalizedSquad,
@@ -64,6 +65,49 @@ export const createDefaultSetup = (registry: ContentRegistry): BattleSetupDraft 
   };
 };
 
+const isModifierRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const validateDraftModifiers = (
+  modifiers: unknown,
+  loadout: LoadoutDefinition,
+  unitDisplayName: string,
+): string[] => {
+  if (!isModifierRecord(modifiers)) {
+    return [`${unitDisplayName} modifiers must be an object`];
+  }
+
+  const diagnostics: string[] = [];
+  for (const [key, value] of Object.entries(modifiers)) {
+    if (!Object.prototype.hasOwnProperty.call(loadout.toggles, key)) {
+      diagnostics.push(
+        `${unitDisplayName} modifier '${key}' is not declared by loadout '${loadout.id}'`,
+      );
+      continue;
+    }
+
+    const defaultValue = loadout.toggles[key]!;
+    if (typeof value !== typeof defaultValue) {
+      diagnostics.push(
+        `${unitDisplayName} modifier '${key}' must be ${
+          typeof defaultValue === "boolean" ? "a boolean" : "a string"
+        }`,
+      );
+      continue;
+    }
+
+    if (typeof defaultValue === "string") {
+      const allowedValues = loadout.toggleOptions?.[key] ?? [defaultValue];
+      if (!allowedValues.includes(value as string)) {
+        diagnostics.push(
+          `${unitDisplayName} modifier '${key}' must be one of: ${allowedValues.join(", ")}`,
+        );
+      }
+    }
+  }
+  return diagnostics;
+};
+
 const validateDraftSquad = (squad: SquadDraft, registry: ContentRegistry): string[] => {
   const diagnostics: string[] = [];
   const unit = registry.unitMap.get(squad.unitTypeId);
@@ -74,8 +118,16 @@ const validateDraftSquad = (squad: SquadDraft, registry: ContentRegistry): strin
   if (!Number.isInteger(squad.count) || squad.count < 1 || squad.count > 2000) {
     diagnostics.push(`${unit.displayName} count must be between 1 and 2000`);
   }
-  if (!unit.allowedLoadouts.includes(squad.loadoutId)) {
+  const canUseLoadout = unit.allowedLoadouts.includes(squad.loadoutId);
+  if (!canUseLoadout) {
     diagnostics.push(`${unit.displayName} cannot use loadout '${squad.loadoutId}'`);
+  } else {
+    const loadout = registry.loadoutMap.get(squad.loadoutId);
+    if (!loadout) {
+      diagnostics.push(`Unknown loadout '${squad.loadoutId}'`);
+    } else {
+      diagnostics.push(...validateDraftModifiers(squad.toggles, loadout, unit.displayName));
+    }
   }
   if (!unit.allowedFormations.includes(squad.formationId)) {
     diagnostics.push(`${unit.displayName} cannot use formation '${squad.formationId}'`);
@@ -91,13 +143,17 @@ export const validateBattleSetupDraft = (
   registry: ContentRegistry,
 ): string[] => {
   const diagnostics: string[] = [];
-  if (!draft.seed.trim()) {
+  if (typeof draft.seed !== "string" || !draft.seed.trim()) {
     diagnostics.push("Seed is required");
   }
   if (!registry.terrainMap.has(draft.terrainId)) {
     diagnostics.push(`Unknown terrain '${draft.terrainId}'`);
   }
-  if (draft.startingDistance < 10 || draft.startingDistance > 500) {
+  if (
+    !Number.isFinite(draft.startingDistance) ||
+    draft.startingDistance < 10 ||
+    draft.startingDistance > 500
+  ) {
     diagnostics.push("Starting distance must be between 10m and 500m");
   }
   if (draft.armyA.squads.length === 0) {

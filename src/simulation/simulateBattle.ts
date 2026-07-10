@@ -319,26 +319,31 @@ const formationColumns = (count: number, formation: FormationDefinition): number
   return Math.max(1, Math.ceil(Math.sqrt(count * 2)));
 };
 
+const wedgeRowForIndex = (indexInSquad: number): number =>
+  Math.floor((Math.sqrt(indexInSquad * 8 + 1) - 1) / 2);
+
 const formationOffset = (
   indexInSquad: number,
   count: number,
   formation: FormationDefinition,
   directionToEnemy: number,
 ): Vec3 => {
-  const columns = formationColumns(count, formation);
-  const row = Math.floor(indexInSquad / columns);
-  const column = indexInSquad % columns;
-  const centeredColumn = column - (Math.min(columns, count) - 1) / 2;
   const spacing = formation.spacing;
   if (formation.widthPreference === "wedge") {
+    const row = wedgeRowForIndex(indexInSquad);
+    const rowStartIndex = (row * (row + 1)) / 2;
     const rowWidth = row + 1;
-    const localColumn = (indexInSquad - (row * (row + 1)) / 2) % Math.max(1, rowWidth);
+    const localColumn = indexInSquad - rowStartIndex;
     return {
       x: -directionToEnemy * row * spacing,
       y: 0,
       z: (localColumn - (rowWidth - 1) / 2) * spacing,
     };
   }
+  const columns = formationColumns(count, formation);
+  const row = Math.floor(indexInSquad / columns);
+  const column = indexInSquad % columns;
+  const centeredColumn = column - (Math.min(columns, count) - 1) / 2;
   return {
     x: -directionToEnemy * row * spacing,
     y: 0,
@@ -346,8 +351,14 @@ const formationOffset = (
   };
 };
 
-const formationRearDepth = (count: number, formation: FormationDefinition): number =>
-  Math.floor(Math.max(0, count - 1) / formationColumns(count, formation)) * formation.spacing;
+const formationRearDepth = (count: number, formation: FormationDefinition): number => {
+  const lastUnitIndex = Math.max(0, count - 1);
+  const rearRow =
+    formation.widthPreference === "wedge"
+      ? wedgeRowForIndex(lastUnitIndex)
+      : Math.floor(lastUnitIndex / formationColumns(count, formation));
+  return rearRow * formation.spacing;
+};
 
 const roleDepth = (role: NormalizedSquad["deploymentRole"]): number => {
   if (role === "support") {

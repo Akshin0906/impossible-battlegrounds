@@ -8,7 +8,10 @@ import terrainsRaw from "../../src/data/terrains.json";
 import unitsRaw from "../../src/data/units.json";
 import weaponsRaw from "../../src/data/weapons.json";
 import type { ContentRegistry } from "../../src/domain/content";
-import { normalizeBattleSetup } from "../../src/simulation/normalizeSetup";
+import {
+  normalizeBattleSetup,
+  validateBattleSetupDraft,
+} from "../../src/simulation/normalizeSetup";
 import { stableHash, stableStringify } from "../../src/simulation/resultHash";
 import { simulateBattle } from "../../src/simulation/simulateBattle";
 
@@ -296,6 +299,89 @@ const armyShatterDraft = (): BattleSetupDraft => ({
 });
 
 describe("red-team simulation regressions", () => {
+  it("rejects undeclared cross-unit loadout modifiers", () => {
+    const draft: BattleSetupDraft = {
+      seed: "forged-modifiers",
+      terrainId: "open_field",
+      startingDistance: 100,
+      armyA: {
+        squads: [
+          {
+            id: "A-roman",
+            unitTypeId: "roman_legionary",
+            count: 1,
+            loadoutId: "roman_standard",
+            formationId: "shield_wall",
+            deploymentRole: "front",
+            toggles: {
+              shield: true,
+              heavyWeapon: true,
+              heavyArmor: true,
+              fasterMobility: true,
+            },
+          },
+        ],
+      },
+      armyB: { squads: [wolfSquad("B-wolf")] },
+    };
+
+    const diagnostics = validateBattleSetupDraft(draft, registry);
+
+    expect(diagnostics).toEqual(
+      expect.arrayContaining([
+        "Roman Legionary modifier 'heavyWeapon' is not declared by loadout 'roman_standard'",
+        "Roman Legionary modifier 'heavyArmor' is not declared by loadout 'roman_standard'",
+        "Roman Legionary modifier 'fasterMobility' is not declared by loadout 'roman_standard'",
+      ]),
+    );
+    expect(() => normalizeBattleSetup(draft, registry)).toThrow(/modifier 'heavyWeapon'/);
+  });
+
+  it("rejects modifier values with the wrong type or an undeclared enum value", () => {
+    const draft = extraAmmoToggleDraft(false);
+    draft.armyA.squads[0]!.toggles = {
+      grenades: "true",
+      extraAmmo: "true",
+      armor: "powered",
+    };
+
+    const diagnostics = validateBattleSetupDraft(draft, registry);
+
+    expect(diagnostics).toEqual(
+      expect.arrayContaining([
+        "U.S. Army Infantry modifier 'grenades' must be a boolean",
+        "U.S. Army Infantry modifier 'extraAmmo' must be a boolean",
+        "U.S. Army Infantry modifier 'armor' must be one of: light, medium, heavy",
+      ]),
+    );
+    expect(() => normalizeBattleSetup(draft, registry)).toThrow(/modifier 'grenades'/);
+  });
+
+  it("rejects non-object modifier payloads", () => {
+    const draft = extraAmmoToggleDraft(false);
+    draft.armyA.squads[0]!.toggles = null as unknown as SquadDraft["toggles"];
+
+    expect(validateBattleSetupDraft(draft, registry)).toContain(
+      "U.S. Army Infantry modifiers must be an object",
+    );
+    expect(() => normalizeBattleSetup(draft, registry)).toThrow(/modifiers must be an object/);
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    "rejects non-finite starting distance %s",
+    (startingDistance) => {
+      const draft = extraAmmoToggleDraft(false);
+      draft.startingDistance = startingDistance;
+
+      expect(validateBattleSetupDraft(draft, registry)).toContain(
+        "Starting distance must be between 10m and 500m",
+      );
+      expect(() => normalizeBattleSetup(draft, registry)).toThrow(
+        /Starting distance must be between 10m and 500m/,
+      );
+    },
+  );
+
   it("applies per-squad loadout toggles to runtime weapon capacity", () => {
     const standard = runBattle(extraAmmoToggleDraft(false));
     const extraAmmo = runBattle(extraAmmoToggleDraft(true));

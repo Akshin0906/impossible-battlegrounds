@@ -380,6 +380,61 @@ describe("simulation core verification", () => {
     expect(new Set(positions).size).toBe(500);
   });
 
+  it("places every unit in a wedge at a unique triangular-row coordinate", () => {
+    const result = runBattle({
+      seed: "wedge-deployment",
+      terrainId: "open_field",
+      startingDistance: 100,
+      armyA: {
+        squads: [
+          {
+            id: "A-knights",
+            unitTypeId: "medieval_knight",
+            count: 8,
+            loadoutId: "knight_lance",
+            formationId: "wedge",
+            deploymentRole: "front",
+            toggles: { lanceCharge: true, heavierArmor: true },
+          },
+        ],
+      },
+      armyB: {
+        squads: [
+          {
+            id: "B-wolf",
+            unitTypeId: "wolf",
+            count: 1,
+            loadoutId: "wolf_natural",
+            formationId: "direct_swarm",
+            deploymentRole: "front",
+            toggles: {},
+          },
+        ],
+      },
+    });
+    const firstSample = result.timeline.samples[0]!;
+    const positions = result.timeline.unitMeta.flatMap((meta, index) => {
+      if (meta.armyId !== "A") {
+        return [];
+      }
+      const offset = index * TIMELINE_STRIDE;
+      return [
+        {
+          x: firstSample.unitState[offset]!,
+          z: firstSample.unitState[offset + 2]!,
+        },
+      ];
+    });
+    const unitsPerRow = new Map<number, number>();
+    for (const position of positions) {
+      unitsPerRow.set(position.x, (unitsPerRow.get(position.x) ?? 0) + 1);
+    }
+
+    expect(positions).toHaveLength(8);
+    expect(new Set(positions.map(({ x, z }) => `${x}:${z}`)).size).toBe(8);
+    expect([...unitsPerRow.values()].sort((a, b) => a - b)).toEqual([1, 2, 2, 3]);
+  });
+
   it("keeps no-morale units from routing in a representative battle", () => {
     const result = runBattle(androidVsBearsDraft());
     const androidIds = new Set(
