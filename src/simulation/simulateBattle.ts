@@ -8,6 +8,7 @@ import type {
   BattleTimeline,
   BleedingState,
   CasualtySummary,
+  CoverNode,
   DamageCause,
   FormationDefinition,
   HealthState,
@@ -83,7 +84,7 @@ type SimUnit = UnitFinalState & {
   aiProfile: AiProfileDefinition;
   weaponRuntimes: WeaponRuntime[];
   coverQuality: number;
-  desiredCover?: Vec3;
+  desiredCoverNodeId?: string;
   lastDamageTime: number;
   actionLockUntil: number;
   deflectionBoost: number;
@@ -151,6 +152,12 @@ type TacticalDirective = {
   mayFire: boolean;
   speedModifier: number;
   action: "advancing" | "repositioning" | "charging" | "waiting";
+};
+
+type CoverReservations = {
+  nodeById: ReadonlyMap<string, CoverNode>;
+  nodeOwners: Map<string, string>;
+  groupCounts: Map<string, number>;
 };
 
 type AmmoMetric = {
@@ -254,6 +261,70 @@ const hasLivingArmy = (units: SimUnit[], armyId: ArmyId): boolean =>
   units.some((unit) => unit.armyId === armyId && isAlive(unit));
 
 const canAct = (unit: SimUnit): boolean => isCombatEffective(unit);
+
+const buildCoverReservations = (
+  units: SimUnit[],
+  squads: Map<string, SquadRuntime>,
+  terrain: RuntimeTerrain,
+): CoverReservations => {
+  const nodeById = new Map(terrain.coverNodes.map((node) => [node.id, node]));
+  const nodeOwners = new Map<string, string>();
+  const groupCounts = new Map<string, number>();
+  for (const unit of units) {
+    const node = unit.desiredCoverNodeId ? nodeById.get(unit.desiredCoverNodeId) : undefined;
+    if (!canAct(unit) || squads.get(unit.squadId)?.phase !== "holding" || !node) {
+      unit.desiredCoverNodeId = undefined;
+      continue;
+    }
+    const groupCount = groupCounts.get(node.capacityGroupId) ?? 0;
+    if (nodeOwners.has(node.id) || groupCount >= node.capacity) {
+      unit.desiredCoverNodeId = undefined;
+      continue;
+    }
+    nodeOwners.set(node.id, unit.id);
+    groupCounts.set(node.capacityGroupId, groupCount + 1);
+  }
+  return { nodeById, nodeOwners, groupCounts };
+};
+
+const releaseCoverReservation = (unit: SimUnit, reservations: CoverReservations): void => {
+  if (!unit.desiredCoverNodeId) {
+    return;
+  }
+  const node = reservations.nodeById.get(unit.desiredCoverNodeId);
+  if (node && reservations.nodeOwners.get(node.id) === unit.id) {
+    reservations.nodeOwners.delete(node.id);
+    const nextCount = Math.max(0, (reservations.groupCounts.get(node.capacityGroupId) ?? 1) - 1);
+    if (nextCount === 0) {
+      reservations.groupCounts.delete(node.capacityGroupId);
+    } else {
+      reservations.groupCounts.set(node.capacityGroupId, nextCount);
+    }
+  }
+  unit.desiredCoverNodeId = undefined;
+};
+
+const coverIsAvailable = (node: CoverNode, reservations: CoverReservations): boolean =>
+  !reservations.nodeOwners.has(node.id) &&
+  (reservations.groupCounts.get(node.capacityGroupId) ?? 0) < node.capacity;
+
+const reserveCover = (unit: SimUnit, node: CoverNode, reservations: CoverReservations): boolean => {
+  if (!coverIsAvailable(node, reservations)) {
+    return false;
+  }
+  releaseCoverReservation(unit, reservations);
+  unit.desiredCoverNodeId = node.id;
+  reservations.nodeOwners.set(node.id, unit.id);
+  reservations.groupCounts.set(
+    node.capacityGroupId,
+    (reservations.groupCounts.get(node.capacityGroupId) ?? 0) + 1,
+  );
+  return true;
+};
+
+const coverProtectsFrom = (cover: CoverNode, threat: Vec3): boolean =>
+  (threat.x - cover.position.x) * cover.normal.x + (threat.z - cover.position.z) * cover.normal.z <
+  0;
 
 const hasNoMorale = (unit: SimUnit): boolean => unit.definition.traits.includes("no_morale");
 
@@ -2128,8 +2199,12 @@ const tacticalDirectiveFor = (
   snapshots: Map<string, SquadSnapshot>,
   contactTarget: SimUnit | undefined,
   terrain: RuntimeTerrain,
+  coverReservations: CoverReservations,
 ): TacticalDirective => {
   const objective = squad.objectiveSquadId ? snapshots.get(squad.objectiveSquadId) : undefined;
+  if (!objective || squad.phase !== "holding") {
+    releaseCoverReservation(unit, coverReservations);
+  }
   const formationDestination = formationPositionFor(unit, squad, terrain);
   if (!objective) {
     return { moveFirst: false, mayFire: false, speedModifier: 1, action: "waiting" };
@@ -2215,24 +2290,33 @@ const tacticalDirectiveFor = (
     };
   }
   if (squad.phase === "holding") {
-    if (
+    const canSeekCover =
       unit.aiProfile.coverSeeking > 0.4 &&
       hasUsableRangedWeapon(unit) &&
-      unit.coverQuality < 0.15 &&
       terrain.coverNodes.length > 0 &&
-      distance2(unit.position, objective.centroid) < 260
-    ) {
-      const retainedCover = unit.desiredCover;
-      const cover = retainedCover
-        ? terrain.coverNodes.find((node) => distance2(node.position, retainedCover) < 0.5)
-        : nearestCover(
-            terrain,
-            unit.position,
-            objective.centroid,
-            24 + unit.aiProfile.coverSeeking * 30,
-          );
+      distance2(unit.position, objective.centroid) < 260;
+    if (canSeekCover) {
+      let cover = unit.desiredCoverNodeId
+        ? coverReservations.nodeById.get(unit.desiredCoverNodeId)
+        : undefined;
+      if (cover && !coverProtectsFrom(cover, objective.centroid)) {
+        releaseCoverReservation(unit, coverReservations);
+        unit.coverQuality = 0;
+        cover = undefined;
+      }
+      if (!cover && unit.coverQuality < 0.15) {
+        const candidate = nearestCover(
+          terrain,
+          unit.position,
+          objective.centroid,
+          24 + unit.aiProfile.coverSeeking * 30,
+          (node) => coverIsAvailable(node, coverReservations),
+        );
+        if (candidate && reserveCover(unit, candidate, coverReservations)) {
+          cover = candidate;
+        }
+      }
       if (cover && distance2(unit.position, cover.position) > 2.2) {
-        unit.desiredCover = cover.position;
         return {
           destination: cover.position,
           moveFirst: true,
@@ -2244,6 +2328,8 @@ const tacticalDirectiveFor = (
       if (cover) {
         unit.coverQuality = clamp(cover.coverQuality, 0, 0.85);
       }
+    } else {
+      releaseCoverReservation(unit, coverReservations);
     }
     return { moveFirst: false, mayFire: true, speedModifier: 1, action: "waiting" };
   }
@@ -2323,6 +2409,7 @@ const processUnit = (
   metrics: SimulationMetrics,
   rngs: RngStreams,
   wasCombatEffectiveAtTickStart: boolean,
+  coverReservations: CoverReservations,
 ): void => {
   const wasDeadAtTurnStart = unit.healthState === "dead";
   const suppressionRecovery = 2.2 * (1 + unit.definition.suppressionResistance / 140);
@@ -2363,6 +2450,7 @@ const processUnit = (
     updateStamina(unit);
   }
   if (!wasCombatEffectiveAtTickStart && !canAct(unit)) {
+    releaseCoverReservation(unit, coverReservations);
     if (unit.healthState === "downed") {
       unit.currentAction = "downed";
     }
@@ -2372,6 +2460,7 @@ const processUnit = (
     return;
   }
   if (unit.moraleState === "routing") {
+    releaseCoverReservation(unit, coverReservations);
     fleeFromBattle(unit, units, terrain);
     if (wasDeadAtTurnStart) {
       unit.currentAction = "dead";
@@ -2383,7 +2472,14 @@ const processUnit = (
   const target = findTarget(unit, units, terrain, squad.objectiveSquadId);
   const contactTarget = target ?? findNearestActiveEnemy(unit, units);
   unit.targetUnitIndex = contactTarget?.index;
-  const directive = tacticalDirectiveFor(unit, squad, snapshots, contactTarget, terrain);
+  const directive = tacticalDirectiveFor(
+    unit,
+    squad,
+    snapshots,
+    contactTarget,
+    terrain,
+    coverReservations,
+  );
   if (directive.moveFirst) {
     applyTacticalMovement(unit, squad, directive, terrain);
     if (wasDeadAtTurnStart) {
@@ -2435,7 +2531,7 @@ const updateSpatialFormationCohesion = (
         (index) =>
           isCombatEffective(units[index]!) &&
           (units[index]!.currentAction === "repositioning" ||
-            units[index]!.desiredCover !== undefined ||
+            units[index]!.desiredCoverNodeId !== undefined ||
             units[index]!.coverQuality > 0.15),
       );
     const phaseTolerance =
@@ -2962,6 +3058,7 @@ export const simulateBattle = (
     const tickStartEffective = new Set(
       stableUnits.filter(isCombatEffective).map((unit) => unit.id),
     );
+    const coverReservations = buildCoverReservations(stableUnits, squads, runtimeTerrain);
     const eventCountBeforeTick = events.length;
     for (const unit of stableUnits) {
       processUnit(
@@ -2975,6 +3072,7 @@ export const simulateBattle = (
         metrics,
         rngs,
         tickStartEffective.has(unit.id),
+        coverReservations,
       );
     }
     applyCasualtyShock(

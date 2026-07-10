@@ -84,6 +84,11 @@ Non-urban terrain height comes from a deterministic integer-lattice value noise 
 
 Line of sight is a deterministic simplified obstacle check rather than physical projectile collision.
 
+Cover is capacity-limited and threat-relative. Trees provide one reservable fighting position, rock
+capacity scales from one to four soldiers using a 1.4 m compact slot-width abstraction, and buildings
+provide one reservable position at each corner. A unit receives cover only from a slot on the protected
+side of the obstacle; occupied slots make it choose another obstacle instead of piling onto the same point.
+
 ## Outcome Rules
 
 An army loses when it has no combat-effective units: every survivor is dead, downed, or routing. Mutual elimination in the same tick is a draw, and both armies losing combat effectiveness in the same tick is also a draw. If neither army can affect the other, or the maximum duration is reached, the result is a stalemate.

@@ -230,6 +230,8 @@ export type TerrainObstacle = {
 
 export type CoverNode = {
   id: string;
+  capacityGroupId: string;
+  capacity: number;
   position: Vec3;
   normal: Vec3;
   coverQuality: number;

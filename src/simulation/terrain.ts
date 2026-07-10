@@ -21,27 +21,116 @@ export type TerrainAabb = {
 export type TerrainPoint = Pick<Vec3, "x" | "z">;
 
 const AABB_EPSILON = 1e-9;
+const COVER_SLOT_SPACING = 1.4;
+const COVER_STANDOFF = 1.4;
 
-const pushCoverForObstacle = (nodes: CoverNode[], obstacle: TerrainObstacle): void => {
-  const offsets = [
-    { x: obstacle.size.x / 2 + 1.4, z: 0, nx: 1, nz: 0 },
-    { x: -obstacle.size.x / 2 - 1.4, z: 0, nx: -1, nz: 0 },
-    { x: 0, z: obstacle.size.z / 2 + 1.4, nx: 0, nz: 1 },
-    { x: 0, z: -obstacle.size.z / 2 - 1.4, nx: 0, nz: -1 },
+const boundedCoverCapacity = (span: number, maximum: number): number =>
+  Math.max(1, Math.min(maximum, Math.floor(Math.abs(span) / COVER_SLOT_SPACING)));
+
+export const obstacleCoverCapacity = (obstacle: TerrainObstacle): number => {
+  if (obstacle.kind === "tree" || obstacle.kind === "building") {
+    return 1;
+  }
+  const averageHorizontalSpan = (Math.abs(obstacle.size.x) + Math.abs(obstacle.size.z)) / 2;
+  return boundedCoverCapacity(averageHorizontalSpan, obstacle.kind === "wall" ? 8 : 4);
+};
+
+const pushBuildingCornerCover = (nodes: CoverNode[], obstacle: TerrainObstacle): void => {
+  const corners = [
+    { sx: 1, sz: 1 },
+    { sx: 1, sz: -1 },
+    { sx: -1, sz: 1 },
+    { sx: -1, sz: -1 },
   ];
-  for (const [index, offset] of offsets.entries()) {
+  for (const [index, corner] of corners.entries()) {
+    const id = `${obstacle.id}-corner-${index}`;
     nodes.push({
-      id: `${obstacle.id}-cover-${index}`,
+      id,
+      capacityGroupId: id,
+      capacity: 1,
       position: quantizeVec3({
-        x: obstacle.position.x + offset.x,
+        x: obstacle.position.x + corner.sx * (Math.abs(obstacle.size.x) / 2 + COVER_STANDOFF),
         y: obstacle.position.y,
-        z: obstacle.position.z + offset.z,
+        z: obstacle.position.z + corner.sz * (Math.abs(obstacle.size.z) / 2 + COVER_STANDOFF),
       }),
-      normal: { x: offset.nx, y: 0, z: offset.nz },
+      normal: {
+        x: corner.sx * Math.SQRT1_2,
+        y: 0,
+        z: corner.sz * Math.SQRT1_2,
+      },
       coverQuality: obstacle.coverQuality,
       blocksLineOfSight: obstacle.blocksLineOfSight,
     });
   }
+};
+
+const pushDirectionalCover = (nodes: CoverNode[], obstacle: TerrainObstacle): void => {
+  const capacity = obstacleCoverCapacity(obstacle);
+  const faces = [
+    {
+      x: Math.abs(obstacle.size.x) / 2 + COVER_STANDOFF,
+      z: 0,
+      nx: 1,
+      nz: 0,
+      tangentSpan: Math.abs(obstacle.size.z),
+      tx: 0,
+      tz: 1,
+    },
+    {
+      x: -Math.abs(obstacle.size.x) / 2 - COVER_STANDOFF,
+      z: 0,
+      nx: -1,
+      nz: 0,
+      tangentSpan: Math.abs(obstacle.size.z),
+      tx: 0,
+      tz: 1,
+    },
+    {
+      x: 0,
+      z: Math.abs(obstacle.size.z) / 2 + COVER_STANDOFF,
+      nx: 0,
+      nz: 1,
+      tangentSpan: Math.abs(obstacle.size.x),
+      tx: 1,
+      tz: 0,
+    },
+    {
+      x: 0,
+      z: -Math.abs(obstacle.size.z) / 2 - COVER_STANDOFF,
+      nx: 0,
+      nz: -1,
+      tangentSpan: Math.abs(obstacle.size.x),
+      tx: 1,
+      tz: 0,
+    },
+  ];
+  for (const [faceIndex, face] of faces.entries()) {
+    const slotCount = Math.min(capacity, boundedCoverCapacity(face.tangentSpan, capacity));
+    for (let slotIndex = 0; slotIndex < slotCount; slotIndex += 1) {
+      const tangentOffset = (slotIndex - (slotCount - 1) / 2) * COVER_SLOT_SPACING;
+      nodes.push({
+        id: `${obstacle.id}-cover-${faceIndex}-slot-${slotIndex}`,
+        capacityGroupId: obstacle.id,
+        capacity,
+        position: quantizeVec3({
+          x: obstacle.position.x + face.x + face.tx * tangentOffset,
+          y: obstacle.position.y,
+          z: obstacle.position.z + face.z + face.tz * tangentOffset,
+        }),
+        normal: { x: face.nx, y: 0, z: face.nz },
+        coverQuality: obstacle.coverQuality,
+        blocksLineOfSight: obstacle.blocksLineOfSight,
+      });
+    }
+  }
+};
+
+const pushCoverForObstacle = (nodes: CoverNode[], obstacle: TerrainObstacle): void => {
+  if (obstacle.kind === "building") {
+    pushBuildingCornerCover(nodes, obstacle);
+    return;
+  }
+  pushDirectionalCover(nodes, obstacle);
 };
 
 const randomPosition = (
@@ -359,10 +448,14 @@ export const nearestCover = (
   position: Vec3,
   threat: Vec3,
   maxDistance: number,
+  canUse: (node: CoverNode) => boolean = () => true,
 ): CoverNode | undefined => {
   let best: CoverNode | undefined;
   let bestScore = Number.POSITIVE_INFINITY;
   for (const node of terrain.coverNodes) {
+    if (!canUse(node)) {
+      continue;
+    }
     const dx = node.position.x - position.x;
     const dz = node.position.z - position.z;
     const distanceSq = dx * dx + dz * dz;
@@ -371,7 +464,10 @@ export const nearestCover = (
     }
     const threatDot =
       (threat.x - node.position.x) * node.normal.x + (threat.z - node.position.z) * node.normal.z;
-    const score = distanceSq - node.coverQuality * 120 - (threatDot < 0 ? 50 : 0);
+    if (threatDot >= -AABB_EPSILON) {
+      continue;
+    }
+    const score = distanceSq - node.coverQuality * 120 - 50;
     if (score < bestScore) {
       best = node;
       bestScore = score;
