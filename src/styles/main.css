@@ -4204,6 +4204,39 @@ fieldset.squad-row {
   font-size: 1.55rem;
 }
 
+@media (min-width: 901px) {
+  .battle-layout {
+    --battle-sidebar-rail: 23.5rem;
+  }
+
+  .battle-stage {
+    width: calc(100% - var(--battle-sidebar-rail));
+  }
+
+  .battlefield-status {
+    right: auto;
+    left: 50%;
+    width: min(37rem, calc(100% - 2rem));
+    transform: translateX(-50%);
+  }
+
+  .battle-onboarding {
+    right: 1rem;
+    width: min(29rem, calc(100% - 2rem));
+  }
+
+  .stage-hint,
+  .completion-banner {
+    right: 1rem;
+  }
+}
+
+@media (min-width: 901px) and (max-height: 620px) and (orientation: landscape) {
+  .battle-layout {
+    --battle-sidebar-rail: 20.5rem;
+  }
+}
+
 @media (max-width: 1050px) {
   .terrain-picker-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

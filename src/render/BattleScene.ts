@@ -25,11 +25,13 @@ import {
   getTerrainVisualStyle,
   type TerrainVisualGeometry,
 } from "./terrainVisuals";
-import { allUnitStatesAt } from "./timelinePlayer";
+import { allUnitStatesAt, type PlaybackUnitState } from "./timelinePlayer";
 import {
   clampBattleCameraTarget,
+  computeBattleCameraFocus,
   getBattleCameraOrbitLimits,
   resolveBattleCameraPreset,
+  type BattleCameraFocus,
   type BattleCameraSubject,
   type CameraPresetId,
   type CameraTargetBounds,
@@ -86,6 +88,15 @@ type CameraTransition = {
   toFieldOfView: number;
 };
 
+type LiveCameraFrame = {
+  resolved: ResolvedBattleCameraPreset;
+  subjectIds: string[];
+  subjectArmyIds: ArmyId[];
+  liveFocus: BattleCameraFocus;
+  armyCounts: Record<ArmyId, number>;
+  inactiveSubjectCount: number;
+};
+
 type TerrainTextureSpec = {
   base: string;
   accents: string[];
@@ -121,6 +132,11 @@ export type BattleSceneDiagnostics = {
     plannedInstances: number;
     realizedBatches: number;
   };
+  playback: {
+    time: number;
+    duration: number;
+    resultHash: string;
+  };
   camera: {
     view: CameraPresetId | "custom";
     position: { x: number; y: number; z: number };
@@ -133,6 +149,14 @@ export type BattleSceneDiagnostics = {
     focusedUnitId: string | null;
     selectedUnitPosition: { x: number; y: number; z: number } | null;
     transitioning: boolean;
+    liveFocus: BattleCameraFocus & { armyCounts: Record<ArmyId, number> };
+    framing: {
+      subjectCount: number;
+      inactiveSubjectCount: number;
+      visibleSubjectCount: number;
+      visibleArmyCounts: Record<ArmyId, number>;
+      focus: BattleCameraFocus;
+    };
   };
   units: {
     total: number;
@@ -200,6 +224,18 @@ const MELEE_VISUAL_SECONDS = 0.16;
 const HIT_FLASH_SECONDS = 0.24;
 const FALL_ANIMATION_SECONDS = 0.55;
 const CAMERA_TRANSITION_MS = 520;
+const CAMERA_TRACKING_HALF_LIFE_SECONDS = 0.45;
+const CAMERA_TRACKING_ZOOM_OUT_HALF_LIFE_SECONDS = 0.3;
+const CAMERA_TRACKING_ZOOM_IN_HALF_LIFE_SECONDS = 1.8;
+const CAMERA_TRACKING_SEEK_THRESHOLD_SECONDS = 1.25;
+const CAMERA_TRACKING_DEAD_ZONE_MIN = 1.5;
+const CAMERA_TRACKING_DEAD_ZONE_RADIUS_FACTOR = 0.015;
+const CAMERA_TRACKING_ZOOM_OUT_FACTOR = 1.04;
+const CAMERA_TRACKING_ZOOM_IN_FACTOR = 0.82;
+const TACTICAL_CAMERA_SUBJECT_LIMIT = 28;
+const CINEMATIC_CAMERA_SUBJECT_LIMIT = 14;
+const CINEMATIC_CAMERA_CONTACT_SPAN = 38;
+const TACTICAL_CAMERA_FRAME_PADDING = 1.12;
 const UNIT_SELECTION_DRAG_THRESHOLD_PX = 6;
 const MAX_SCORCH_DECALS = 18;
 const MAX_BLOOD_DECALS = 44;
@@ -209,6 +245,9 @@ const UP_AXIS = new THREE.Vector3(0, 1, 0);
 const PLANE_NORMAL_AXIS = new THREE.Vector3(0, 0, 1);
 const MARKER_COLOR_ROUTING = new THREE.Color("#f59e0b");
 const MARKER_COLOR_DOWNED = new THREE.Color("#9ca3af");
+
+const cameraTrackingBlendAlpha = (elapsedSeconds: number, halfLifeSeconds: number): number =>
+  1 - 2 ** (-Math.max(0, elapsedSeconds) / halfLifeSeconds);
 
 const lastEventIndexAtOrBefore = (events: BattleEvent[], time: number): number => {
   let low = 0;
@@ -630,8 +669,14 @@ export class BattleScene {
   private selectionEventCount = 0;
   private cameraTargetBounds: CameraTargetBounds;
   private cameraInitialized = false;
+  private liveCameraFrame: LiveCameraFrame | null = null;
+  private lastCameraTrackingTime: number | null = null;
+  private lastCameraTrackingFrameAt: number | null = null;
   private readonly cameraFollowTarget = new THREE.Vector3();
   private readonly cameraFollowDelta = new THREE.Vector3();
+  private readonly cameraTrackingTarget = new THREE.Vector3();
+  private readonly cameraTrackingDirection = new THREE.Vector3();
+  private readonly cameraProjectionPoint = new THREE.Vector3();
   private terrainVisualInstanceCount = 0;
   private readonly effectStart = new THREE.Vector3();
   private readonly effectEnd = new THREE.Vector3();
@@ -719,7 +764,7 @@ export class BattleScene {
     }
     this.selectedUnitId = unitId;
     this.syncUnits(this.currentTime);
-    if (this.activeCameraPreset !== "overview" && this.activeCameraPreset !== "custom" && unitId) {
+    if (this.activeCameraPreset === "selected" && unitId) {
       this.applyCameraPreset(this.activeCameraPreset, false);
     }
     this.requestRender();
@@ -875,6 +920,28 @@ export class BattleScene {
       this.camera.position.x - this.controls.target.x,
       this.camera.position.z - this.controls.target.z,
     );
+    const liveFrame = this.liveCameraFrame ?? this.resolveLiveCameraFrame("overview");
+    let visibleFramingSubjects = 0;
+    const visibleArmyCounts: Record<ArmyId, number> = { A: 0, B: 0 };
+    this.camera.updateMatrixWorld(true);
+    for (const [index, unitId] of liveFrame.subjectIds.entries()) {
+      const group = this.unitGroups.get(unitId);
+      if (!group) {
+        continue;
+      }
+      this.cameraProjectionPoint.copy(group.position).project(this.camera);
+      if (
+        Math.abs(this.cameraProjectionPoint.x) <= 1.05 &&
+        Math.abs(this.cameraProjectionPoint.y) <= 1.05 &&
+        Math.abs(this.cameraProjectionPoint.z) <= 1
+      ) {
+        visibleFramingSubjects += 1;
+        const armyId = liveFrame.subjectArmyIds[index];
+        if (armyId) {
+          visibleArmyCounts[armyId] += 1;
+        }
+      }
+    }
     return {
       terrainId: this.result.runtimeTerrain.definition.id,
       visualVersion: TERRAIN_VISUAL_VERSION,
@@ -900,6 +967,11 @@ export class BattleScene {
       terrain: {
         plannedInstances: this.terrainVisualInstanceCount,
         realizedBatches,
+      },
+      playback: {
+        time: this.currentTime,
+        duration: this.result.timeline.duration,
+        resultHash: this.result.resultHash,
       },
       camera: {
         view: this.activeCameraPreset,
@@ -929,6 +1001,23 @@ export class BattleScene {
             }
           : null,
         transitioning: this.cameraTransition !== null,
+        liveFocus: {
+          center: { ...liveFrame.liveFocus.center },
+          radius: liveFrame.liveFocus.radius,
+          subjectCount: liveFrame.liveFocus.subjectCount,
+          armyCounts: { ...liveFrame.armyCounts },
+        },
+        framing: {
+          subjectCount: liveFrame.subjectIds.length,
+          inactiveSubjectCount: liveFrame.inactiveSubjectCount,
+          visibleSubjectCount: visibleFramingSubjects,
+          visibleArmyCounts,
+          focus: {
+            center: { ...liveFrame.resolved.focus.center },
+            radius: liveFrame.resolved.focus.radius,
+            subjectCount: liveFrame.resolved.focus.subjectCount,
+          },
+        },
       },
       units: {
         total: this.unitGroups.size,
@@ -958,37 +1047,202 @@ export class BattleScene {
     };
   }
 
-  private resolveCameraPreset(preset: CameraPresetId): ResolvedBattleCameraPreset {
-    const unitGroups = [...this.unitGroups.values()];
+  private isCameraActiveState(state: PlaybackUnitState): boolean {
+    return (
+      state.healthState !== "dead" &&
+      state.healthState !== "downed" &&
+      state.moraleState !== "routing"
+    );
+  }
+
+  private closestCameraStates(
+    states: PlaybackUnitState[],
+    point: Readonly<{ x: number; z: number }>,
+    limit: number,
+  ): PlaybackUnitState[] {
+    return [...states]
+      .sort((left, right) => {
+        const leftDistance = Math.hypot(left.position.x - point.x, left.position.z - point.z);
+        const rightDistance = Math.hypot(right.position.x - point.x, right.position.z - point.z);
+        return leftDistance - rightDistance;
+      })
+      .slice(0, limit);
+  }
+
+  private localCameraStatesFor(
+    preset: CameraPresetId,
+    states: PlaybackUnitState[],
+  ): PlaybackUnitState[] {
+    const limit =
+      preset === "tactical"
+        ? TACTICAL_CAMERA_SUBJECT_LIMIT
+        : preset === "cinematic"
+          ? CINEMATIC_CAMERA_SUBJECT_LIMIT
+          : states.length;
+    if (states.length <= limit) {
+      return states;
+    }
+
+    const armyA = states.filter((state) => state.armyId === "A");
+    const armyB = states.filter((state) => state.armyId === "B");
+    if (armyA.length === 0 || armyB.length === 0) {
+      const center = states.reduce(
+        (total, state) => ({
+          x: total.x + state.position.x / states.length,
+          z: total.z + state.position.z / states.length,
+        }),
+        { x: 0, z: 0 },
+      );
+      return this.closestCameraStates(states, center, limit);
+    }
+
+    const centerOf = (army: PlaybackUnitState[]) =>
+      army.reduce(
+        (total, state) => ({
+          x: total.x + state.position.x / army.length,
+          z: total.z + state.position.z / army.length,
+        }),
+        { x: 0, z: 0 },
+      );
+    const closestTo = (army: PlaybackUnitState[], point: Readonly<{ x: number; z: number }>) =>
+      this.closestCameraStates(army, point, 1)[0]!;
+
+    const centerB = centerOf(armyB);
+    let frontA = closestTo(armyA, centerB);
+    let frontB = closestTo(armyB, frontA.position);
+    frontA = closestTo(armyA, frontB.position);
+    frontB = closestTo(armyB, frontA.position);
+    const frontDistance = Math.hypot(
+      frontA.position.x - frontB.position.x,
+      frontA.position.z - frontB.position.z,
+    );
+    if (preset === "cinematic" && frontDistance > CINEMATIC_CAMERA_CONTACT_SPAN) {
+      const isEngaged = (state: PlaybackUnitState) =>
+        state.currentAction === "firing" ||
+        state.currentAction === "melee" ||
+        state.currentAction === "charging";
+      const anchor = isEngaged(frontB) && !isEngaged(frontA) ? frontB : frontA;
+      const anchorArmy = anchor.armyId === "A" ? armyA : armyB;
+      return this.closestCameraStates(anchorArmy, anchor.position, limit);
+    }
+    const contactCenter = {
+      x: (frontA.position.x + frontB.position.x) / 2,
+      z: (frontA.position.z + frontB.position.z) / 2,
+    };
+    const perArmyLimit = Math.floor(limit / 2);
+    const selected = [
+      ...this.closestCameraStates(armyA, contactCenter, perArmyLimit),
+      ...this.closestCameraStates(armyB, contactCenter, perArmyLimit),
+    ];
+    if (selected.length >= limit) {
+      return selected;
+    }
+    const selectedIds = new Set(selected.map((state) => state.id));
+    return [
+      ...selected,
+      ...this.closestCameraStates(
+        states.filter((state) => !selectedIds.has(state.id)),
+        contactCenter,
+        limit - selected.length,
+      ),
+    ];
+  }
+
+  private ensureTacticalCameraDistance(
+    resolved: ResolvedBattleCameraPreset,
+  ): ResolvedBattleCameraPreset {
+    if (resolved.preset !== "tactical") {
+      return resolved;
+    }
+    const verticalHalfFieldOfView = THREE.MathUtils.degToRad(resolved.fieldOfView / 2);
+    const horizontalHalfFieldOfView = Math.atan(
+      Math.tan(verticalHalfFieldOfView) * this.camera.aspect,
+    );
+    const limitingHalfFieldOfView = Math.min(verticalHalfFieldOfView, horizontalHalfFieldOfView);
+    const requiredDistance =
+      (resolved.focus.radius / Math.tan(limitingHalfFieldOfView)) * TACTICAL_CAMERA_FRAME_PADDING;
+    const distance = THREE.MathUtils.clamp(
+      Math.max(resolved.distance, requiredDistance),
+      resolved.orbit.minDistance,
+      resolved.orbit.maxDistance,
+    );
+    if (distance <= resolved.distance) {
+      return resolved;
+    }
+    const distanceScale = distance / resolved.distance;
+    return {
+      ...resolved,
+      distance,
+      position: {
+        x: resolved.target.x + (resolved.position.x - resolved.target.x) * distanceScale,
+        y: resolved.target.y + (resolved.position.y - resolved.target.y) * distanceScale,
+        z: resolved.target.z + (resolved.position.z - resolved.target.z) * distanceScale,
+      },
+    };
+  }
+
+  private resolveLiveCameraFrame(
+    preset: CameraPresetId,
+    states = allUnitStatesAt(this.result, this.currentTime),
+  ): LiveCameraFrame {
+    const activeStates = states.filter((state) => this.isCameraActiveState(state));
+    const livingStates = states.filter((state) => state.healthState !== "dead");
+    const framingStates =
+      activeStates.length > 0 ? activeStates : livingStates.length > 0 ? livingStates : states;
+    const availableStates = framingStates.filter((state) => this.unitGroups.has(state.id));
+    const localStates = this.localCameraStatesFor(preset, availableStates);
+    const framingGroups: THREE.Group[] = [];
+    const subjectIds: string[] = [];
+    const subjectArmyIds: ArmyId[] = [];
+    const armyCounts: Record<ArmyId, number> = { A: 0, B: 0 };
+    let inactiveSubjectCount = 0;
+
+    for (const state of availableStates) {
+      armyCounts[state.armyId] += 1;
+    }
+    for (const state of localStates) {
+      const group = this.unitGroups.get(state.id)!;
+      framingGroups.push(group);
+      subjectIds.push(state.id);
+      subjectArmyIds.push(state.armyId);
+      if (!this.isCameraActiveState(state)) {
+        inactiveSubjectCount += 1;
+      }
+    }
+
     const selectedGroup = this.selectedUnitId
       ? this.unitGroups.get(this.selectedUnitId)
       : undefined;
-    let framedGroups = unitGroups;
-    if ((preset === "tactical" || preset === "cinematic") && selectedGroup) {
-      const anchorX = selectedGroup.position.x;
-      const anchorZ = selectedGroup.position.z;
-      const localUnitLimit = preset === "tactical" ? 28 : 14;
-      framedGroups = [...unitGroups]
-        .sort((left, right) => {
-          const leftDistance = Math.hypot(left.position.x - anchorX, left.position.z - anchorZ);
-          const rightDistance = Math.hypot(right.position.x - anchorX, right.position.z - anchorZ);
-          return leftDistance - rightDistance;
-        })
-        .slice(0, localUnitLimit);
-    }
-    const subjects = framedGroups.map((group) => this.cameraSubjectFor(group));
-    return resolveBattleCameraPreset({
-      preset,
-      terrainSize: this.result.runtimeTerrain.definition.size,
-      aspect: this.camera.aspect,
-      subjects,
-      selectedUnit: selectedGroup ? this.cameraSubjectFor(selectedGroup) : undefined,
-    });
+    const subjects = framingGroups.map((group) => this.cameraSubjectFor(group));
+    const liveSubjects = availableStates.map((state) =>
+      this.cameraSubjectFor(this.unitGroups.get(state.id)!),
+    );
+    const resolved = this.ensureTacticalCameraDistance(
+      resolveBattleCameraPreset({
+        preset,
+        terrainSize: this.result.runtimeTerrain.definition.size,
+        aspect: this.camera.aspect,
+        subjects,
+        selectedUnit: selectedGroup ? this.cameraSubjectFor(selectedGroup) : undefined,
+      }),
+    );
+    return {
+      resolved,
+      subjectIds,
+      subjectArmyIds,
+      liveFocus: computeBattleCameraFocus(this.result.runtimeTerrain.definition.size, liveSubjects),
+      armyCounts,
+      inactiveSubjectCount,
+    };
   }
 
   private applyCameraPreset(preset: CameraPresetId, immediate: boolean): void {
     const effectivePreset = preset === "selected" && !this.selectedUnitId ? "tactical" : preset;
-    const resolved = this.resolveCameraPreset(effectivePreset);
+    const frame = this.resolveLiveCameraFrame(effectivePreset);
+    const resolved = frame.resolved;
+    this.liveCameraFrame = frame;
+    this.lastCameraTrackingTime = this.currentTime;
+    this.lastCameraTrackingFrameAt = null;
     this.activeCameraPreset = effectivePreset;
     this.cameraTargetBounds = resolved.targetBounds;
     this.controls.minDistance = resolved.orbit.minDistance;
@@ -1053,8 +1307,191 @@ export class BattleScene {
     this.camera.updateProjectionMatrix();
     if (progress >= 1) {
       this.cameraTransition = null;
+      this.lastCameraTrackingFrameAt = now;
       return false;
     }
+    return true;
+  }
+
+  private updateCameraForPlayback(states: PlaybackUnitState[], time: number): void {
+    if (this.activeCameraPreset === "custom") {
+      this.liveCameraFrame = this.resolveLiveCameraFrame("overview", states);
+      this.lastCameraTrackingTime = null;
+      this.lastCameraTrackingFrameAt = null;
+      return;
+    }
+    if (this.activeCameraPreset === "selected") {
+      this.liveCameraFrame = this.resolveLiveCameraFrame("selected", states);
+      this.lastCameraTrackingTime = time;
+      this.lastCameraTrackingFrameAt = null;
+      this.followSelectedUnit();
+      return;
+    }
+    this.followLiveBattle(states, time);
+  }
+
+  private followLiveBattle(states: PlaybackUnitState[], time: number): void {
+    const preset = this.activeCameraPreset;
+    if (preset === "custom" || preset === "selected") {
+      return;
+    }
+
+    const frame = this.resolveLiveCameraFrame(preset, states);
+    const resolved = frame.resolved;
+    this.liveCameraFrame = frame;
+    this.cameraTargetBounds = resolved.targetBounds;
+    this.controls.minDistance = resolved.orbit.minDistance;
+    this.controls.maxDistance = resolved.orbit.maxDistance;
+    this.controls.minPolarAngle = resolved.orbit.minPolarAngle;
+    this.controls.maxPolarAngle = resolved.orbit.maxPolarAngle;
+
+    const desiredTarget = this.cameraFollowTarget.set(
+      resolved.target.x,
+      resolved.target.y,
+      resolved.target.z,
+    );
+    const desiredPosition = this.cameraFollowDelta.set(
+      resolved.position.x,
+      resolved.position.y,
+      resolved.position.z,
+    );
+    const previousTrackingTime = this.lastCameraTrackingTime;
+    const elapsed = previousTrackingTime === null ? 0 : time - previousTrackingTime;
+    const isTimelineJump =
+      previousTrackingTime === null ||
+      elapsed < 0 ||
+      Math.abs(elapsed) > CAMERA_TRACKING_SEEK_THRESHOLD_SECONDS;
+    this.lastCameraTrackingTime = time;
+
+    const reduceMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (isTimelineJump) {
+      this.lastCameraTrackingFrameAt = null;
+      if (reduceMotion) {
+        this.cameraTransition = null;
+        this.camera.position.copy(desiredPosition);
+        this.controls.target.copy(desiredTarget);
+        this.camera.fov = resolved.fieldOfView;
+        this.camera.updateProjectionMatrix();
+        this.controls.update();
+      } else {
+        this.cameraTransition = {
+          preset,
+          startedAt: performance.now(),
+          duration: CAMERA_TRANSITION_MS,
+          fromPosition: this.camera.position.clone(),
+          fromTarget: this.controls.target.clone(),
+          fromFieldOfView: this.camera.fov,
+          toPosition: desiredPosition.clone(),
+          toTarget: desiredTarget.clone(),
+          toFieldOfView: resolved.fieldOfView,
+        };
+      }
+      this.requestRender();
+      return;
+    }
+
+    const transition = this.cameraTransition;
+    if (transition?.preset === preset) {
+      transition.toTarget.copy(desiredTarget);
+      transition.toPosition.copy(desiredPosition);
+      transition.toFieldOfView = resolved.fieldOfView;
+      return;
+    }
+
+    if (reduceMotion) {
+      this.camera.position.copy(desiredPosition);
+      this.controls.target.copy(desiredTarget);
+      this.camera.fov = resolved.fieldOfView;
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+    }
+    this.requestRender();
+  }
+
+  private updateLiveCameraTracking(now: number): boolean {
+    const preset = this.activeCameraPreset;
+    const frame = this.liveCameraFrame;
+    if (preset === "custom" || preset === "selected" || !frame || this.cameraTransition !== null) {
+      this.lastCameraTrackingFrameAt = null;
+      return false;
+    }
+
+    const reduceMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduceMotion) {
+      this.lastCameraTrackingFrameAt = null;
+      return false;
+    }
+
+    const resolved = frame.resolved;
+    const previousFrameAt = this.lastCameraTrackingFrameAt;
+    this.lastCameraTrackingFrameAt = now;
+    const trackingElapsed =
+      previousFrameAt === null
+        ? 1 / 60
+        : THREE.MathUtils.clamp((now - previousFrameAt) / 1000, 0, 0.1);
+    const desiredTarget = this.cameraFollowTarget.set(
+      resolved.target.x,
+      resolved.target.y,
+      resolved.target.z,
+    );
+    const targetDeadZone = Math.max(
+      CAMERA_TRACKING_DEAD_ZONE_MIN,
+      resolved.focus.radius * CAMERA_TRACKING_DEAD_ZONE_RADIUS_FACTOR,
+    );
+    const targetDistance = Math.hypot(
+      desiredTarget.x - this.controls.target.x,
+      desiredTarget.z - this.controls.target.z,
+    );
+    const targetNeedsTracking = targetDistance > targetDeadZone;
+    const targetAlpha = cameraTrackingBlendAlpha(
+      trackingElapsed,
+      CAMERA_TRACKING_HALF_LIFE_SECONDS,
+    );
+    this.cameraTrackingTarget.copy(this.controls.target);
+    if (targetNeedsTracking) {
+      this.cameraTrackingTarget.lerp(desiredTarget, targetAlpha);
+    }
+
+    const currentDistance = this.camera.position.distanceTo(this.controls.target);
+    let nextDistance = currentDistance;
+    const needsZoomOut = resolved.distance > currentDistance * CAMERA_TRACKING_ZOOM_OUT_FACTOR;
+    const needsZoomIn = resolved.distance < currentDistance * CAMERA_TRACKING_ZOOM_IN_FACTOR;
+    if (needsZoomOut) {
+      const alpha = cameraTrackingBlendAlpha(
+        trackingElapsed,
+        CAMERA_TRACKING_ZOOM_OUT_HALF_LIFE_SECONDS,
+      );
+      nextDistance = THREE.MathUtils.lerp(currentDistance, resolved.distance, alpha);
+    } else if (needsZoomIn) {
+      const alpha = cameraTrackingBlendAlpha(
+        trackingElapsed,
+        CAMERA_TRACKING_ZOOM_IN_HALF_LIFE_SECONDS,
+      );
+      nextDistance = THREE.MathUtils.lerp(currentDistance, resolved.distance, alpha);
+    }
+
+    if (!targetNeedsTracking && !needsZoomOut && !needsZoomIn) {
+      return false;
+    }
+
+    this.cameraTrackingDirection
+      .set(
+        resolved.position.x - resolved.target.x,
+        resolved.position.y - resolved.target.y,
+        resolved.position.z - resolved.target.z,
+      )
+      .normalize();
+    this.controls.target.copy(this.cameraTrackingTarget);
+    this.camera.position
+      .copy(this.cameraTrackingTarget)
+      .addScaledVector(this.cameraTrackingDirection, nextDistance);
+    this.camera.fov = resolved.fieldOfView;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
     return true;
   }
 
@@ -3416,7 +3853,8 @@ export class BattleScene {
   }
 
   private syncUnits(time: number): void {
-    for (const state of allUnitStatesAt(this.result, time)) {
+    const states = allUnitStatesAt(this.result, time);
+    for (const state of states) {
       const group = this.unitGroups.get(state.id);
       if (!group) {
         continue;
@@ -3538,7 +3976,7 @@ export class BattleScene {
         }
       }
     }
-    this.followSelectedUnit();
+    this.updateCameraForPlayback(states, time);
   }
 
   private syncEffects(time: number): void {
@@ -4069,9 +4507,10 @@ export class BattleScene {
       return;
     }
     const cameraTransitionActive = this.updateCameraTransition(performance.now());
+    const liveCameraTrackingActive = this.updateLiveCameraTracking(performance.now());
     const controlsChanged = this.controls.update();
     this.renderScene();
-    if (controlsChanged || cameraTransitionActive) {
+    if (controlsChanged || cameraTransitionActive || liveCameraTrackingActive) {
       this.requestRender();
     }
   };

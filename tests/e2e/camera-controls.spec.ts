@@ -4,8 +4,11 @@ import type { CameraPresetId } from "../../src/render/battleCamera";
 
 type CameraDiagnostics = BattleSceneDiagnostics["camera"];
 
-const startDefaultBattle = async (page: Page) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
+const startDefaultBattle = async (
+  page: Page,
+  reducedMotion: "reduce" | "no-preference" = "reduce",
+) => {
+  await page.emulateMedia({ reducedMotion });
   await page.goto("/?dev=true");
   await page.getByRole("button", { name: /Start battle/i }).click();
   await expect(page.getByLabel("3D battle playback")).toBeVisible({ timeout: 60_000 });
@@ -16,15 +19,18 @@ const startDefaultBattle = async (page: Page) => {
     .toBe(true);
 };
 
-const readCamera = async (page: Page): Promise<CameraDiagnostics> => {
+const readDiagnostics = async (page: Page): Promise<BattleSceneDiagnostics> => {
   const diagnostics = await page.evaluate<BattleSceneDiagnostics | undefined>(() =>
     window.__battleDiagnostics?.(),
   );
   if (!diagnostics) {
     throw new Error("Battle diagnostics are unavailable. Start the battle with ?dev=true.");
   }
-  return diagnostics.camera;
+  return diagnostics;
 };
+
+const readCamera = async (page: Page): Promise<CameraDiagnostics> =>
+  (await readDiagnostics(page)).camera;
 
 const waitForCamera = async (
   page: Page,
@@ -48,8 +54,8 @@ const horizontalDistance = (
   second: Readonly<{ x: number; z: number }>,
 ): number => Math.hypot(first.x - second.x, first.z - second.z);
 
-const seekTimeline = async (page: Page, fraction: number) => {
-  await page.getByLabel("Timeline").evaluate((element, requestedFraction) => {
+const seekTimeline = async (page: Page, fraction: number): Promise<number> =>
+  page.getByLabel("Timeline").evaluate((element, requestedFraction) => {
     const input = element as HTMLInputElement;
     const duration = Number(input.max);
     const nextValue = Math.min(duration, Math.max(0, duration * requestedFraction));
@@ -59,8 +65,28 @@ const seekTimeline = async (page: Page, fraction: number) => {
     );
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new Event("change", { bubbles: true }));
+    return Number(input.value);
   }, fraction);
-};
+
+const graduallySeekTimeline = async (page: Page, fraction: number): Promise<number> =>
+  page.getByLabel("Timeline").evaluate((element, requestedFraction) => {
+    const input = element as HTMLInputElement;
+    const duration = Number(input.max);
+    const target = Math.min(duration, Math.max(0, duration * requestedFraction));
+    const dispatchValue = (value: number) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        String(value),
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    for (let value = 1; value < target; value += 1) {
+      dispatchValue(value);
+    }
+    dispatchValue(target);
+    return Number(input.value);
+  }, fraction);
 
 test.describe("battle camera controls", () => {
   test("renders deliberate presets, keyboard shortcuts, and a tracking unit view", async ({
@@ -99,7 +125,9 @@ test.describe("battle camera controls", () => {
     await tacticalButton.click();
     await expect(tacticalButton).toHaveAttribute("aria-pressed", "true");
     const tactical = await waitForCamera(page, "tactical", 38);
-    expect(tactical.distance).toBeLessThan(overview.distance);
+    expect(tactical.distance).toBeGreaterThan(tactical.minDistance);
+    expect(tactical.distance).toBeLessThanOrEqual(tactical.maxDistance);
+    expect(tactical.framing.subjectCount).toBeLessThan(overview.framing.subjectCount);
     expect(tactical.elevationDegrees).toBeGreaterThan(overview.elevationDegrees);
 
     await cinematicButton.click();
@@ -220,5 +248,143 @@ test.describe("battle camera controls", () => {
     expect(focused.selectedUnitPosition).not.toBeNull();
     expect(horizontalDistance(focused.target, focused.selectedUnitPosition!)).toBeLessThan(0.15);
     await expect(stage).toBeInViewport({ ratio: 0.5 });
+  });
+
+  test("tracks the live fight after both armies march away from their starting positions", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await startDefaultBattle(page);
+
+    const desktopLayout = await page.evaluate(() => {
+      const stage = document.querySelector(".battle-stage")!.getBoundingClientRect();
+      const sidebar = document.querySelector(".battle-sidebar")!.getBoundingClientRect();
+      return {
+        sidebarLeft: sidebar.left,
+        stageRight: stage.right,
+      };
+    });
+    expect(desktopLayout.stageRight).toBeCloseTo(desktopLayout.sidebarLeft, 0);
+
+    const cameraViews = page.getByRole("group", { name: "Camera views" });
+    const presets = [
+      {
+        button: "Overview",
+        fieldOfView: 46,
+        minimumVisibleSubjects: 36,
+        subjectCount: 40,
+        visibleArmies: "both",
+        view: "overview",
+      },
+      {
+        button: "Tactical",
+        fieldOfView: 38,
+        minimumVisibleSubjects: 25,
+        subjectCount: 28,
+        visibleArmies: "both",
+        view: "tactical",
+      },
+      {
+        button: "Cinematic",
+        fieldOfView: 34,
+        minimumVisibleSubjects: 12,
+        subjectCount: 14,
+        visibleArmies: "any",
+        view: "cinematic",
+      },
+    ] as const;
+
+    for (const preset of presets) {
+      await seekTimeline(page, 0);
+      await cameraViews.getByRole("button", { name: preset.button }).click();
+      const openingCamera = await waitForCamera(page, preset.view, preset.fieldOfView);
+      const openingFocus = openingCamera.liveFocus.center;
+
+      const lateTime = await seekTimeline(page, 0.8);
+      await expect
+        .poll(async () => {
+          const diagnostics = await readDiagnostics(page);
+          return {
+            hash: diagnostics.playback.resultHash,
+            time: diagnostics.playback.time,
+            transitioning: diagnostics.camera.transitioning,
+            view: diagnostics.camera.view,
+          };
+        })
+        .toEqual({
+          hash: "19b1e08d",
+          time: lateTime,
+          transitioning: false,
+          view: preset.view,
+        });
+
+      const lateCamera = await readCamera(page);
+      expect(lateCamera.liveFocus.armyCounts).toEqual({ A: 20, B: 20 });
+      expect(lateCamera.framing.subjectCount).toBe(preset.subjectCount);
+      expect(lateCamera.framing.inactiveSubjectCount).toBe(0);
+      expect(lateCamera.framing.visibleSubjectCount).toBeGreaterThanOrEqual(
+        preset.minimumVisibleSubjects,
+      );
+      if (preset.visibleArmies === "both") {
+        expect(lateCamera.framing.visibleArmyCounts.A).toBeGreaterThan(0);
+        expect(lateCamera.framing.visibleArmyCounts.B).toBeGreaterThan(0);
+      } else {
+        expect(Object.values(lateCamera.framing.visibleArmyCounts).some((count) => count > 0)).toBe(
+          true,
+        );
+      }
+      expect(horizontalDistance(openingFocus, lateCamera.liveFocus.center)).toBeGreaterThan(120);
+      expect(horizontalDistance(lateCamera.target, lateCamera.framing.focus.center)).toBeLessThan(
+        0.01,
+      );
+      expect(
+        horizontalDistance(lateCamera.target, lateCamera.liveFocus.center),
+      ).toBeLessThanOrEqual(lateCamera.liveFocus.radius);
+      expect(lateCamera.selectedUnitPosition).not.toBeNull();
+      expect(
+        horizontalDistance(lateCamera.target, lateCamera.selectedUnitPosition!),
+      ).toBeGreaterThan(100);
+    }
+  });
+
+  test("smoothly converges on the moving fight during ordinary playback updates", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await startDefaultBattle(page, "no-preference");
+    await expect
+      .poll(() => page.evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches))
+      .toBe(false);
+
+    const pauseButton = page.getByRole("button", { name: "Pause playback" });
+    await expect(pauseButton).toBeVisible();
+    await pauseButton.click();
+    await seekTimeline(page, 0);
+    const cameraViews = page.getByRole("group", { name: "Camera views" });
+    await cameraViews.getByRole("button", { name: "Overview" }).click();
+    await expect.poll(async () => (await readCamera(page)).transitioning).toBe(false);
+    const openingCamera = await readCamera(page);
+
+    const lateTime = await graduallySeekTimeline(page, 0.8);
+    await expect
+      .poll(async () => {
+        const diagnostics = await readDiagnostics(page);
+        return {
+          time: diagnostics.playback.time,
+          transitioning: diagnostics.camera.transitioning,
+        };
+      })
+      .toEqual({ time: lateTime, transitioning: false });
+    await expect
+      .poll(async () => {
+        const camera = await readCamera(page);
+        return horizontalDistance(camera.target, camera.framing.focus.center);
+      })
+      .toBeLessThanOrEqual(5);
+
+    const lateCamera = await readCamera(page);
+    expect(horizontalDistance(openingCamera.target, lateCamera.target)).toBeGreaterThan(120);
+    expect(lateCamera.framing.inactiveSubjectCount).toBe(0);
+    expect(lateCamera.framing.visibleSubjectCount).toBeGreaterThanOrEqual(36);
   });
 });
