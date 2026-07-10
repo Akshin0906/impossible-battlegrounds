@@ -1,122 +1,182 @@
 [
   {
     "id": "historical_formation",
-    "displayName": "Historical Formation",
+    "displayName": "Cohesive Volley Line",
     "targetPriority": "nearest",
     "coverSeeking": 0.05,
     "aggression": 0.72,
     "flankPreference": 0.12,
     "moraleStyle": "disciplined",
+    "tactics": {
+      "maneuver": "cohesive",
+      "rangePolicy": "close",
+      "chargePolicy": "coordinated"
+    },
     "special": ["keep_cohesion", "throw_before_melee"]
   },
   {
     "id": "historical_shock",
-    "displayName": "Historical Shock",
+    "displayName": "Dismounted Assault Line",
     "targetPriority": "nearest",
     "coverSeeking": 0.02,
     "aggression": 0.88,
     "flankPreference": 0.08,
     "moraleStyle": "disciplined",
+    "tactics": {
+      "maneuver": "cohesive",
+      "rangePolicy": "close",
+      "chargePolicy": "coordinated"
+    },
     "special": ["charge_bonus"]
   },
   {
     "id": "historical_skirmish",
-    "displayName": "Historical Skirmish",
+    "displayName": "Loadout-Led Skirmish",
     "targetPriority": "threat",
     "coverSeeking": 0.12,
     "aggression": 0.7,
     "flankPreference": 0.22,
     "moraleStyle": "normal",
+    "tactics": {
+      "maneuver": "cohesive",
+      "rangePolicy": "effective",
+      "chargePolicy": "coordinated"
+    },
     "special": ["hybrid_range"]
   },
   {
     "id": "modern_cover",
-    "displayName": "Modern Cover",
+    "displayName": "Army Fire and Maneuver",
     "targetPriority": "threat",
     "coverSeeking": 0.72,
     "aggression": 0.58,
     "flankPreference": 0.28,
     "moraleStyle": "disciplined",
+    "tactics": {
+      "maneuver": "bounding",
+      "rangePolicy": "effective",
+      "chargePolicy": "last_resort"
+    },
     "special": ["cover", "grenade_safety", "fallback"]
   },
   {
     "id": "modern_assault",
-    "displayName": "Modern Assault",
+    "displayName": "Marine Fire and Assault",
     "targetPriority": "threat",
     "coverSeeking": 0.62,
     "aggression": 0.72,
     "flankPreference": 0.24,
     "moraleStyle": "disciplined",
+    "tactics": {
+      "maneuver": "bounding",
+      "rangePolicy": "effective",
+      "chargePolicy": "last_resort"
+    },
     "special": ["cover", "grenade_safety", "assault"]
   },
   {
     "id": "modern_elite",
-    "displayName": "Modern Elite",
+    "displayName": "SOF Flank and Overwatch",
     "targetPriority": "threat",
     "coverSeeking": 0.86,
     "aggression": 0.68,
     "flankPreference": 0.42,
     "moraleStyle": "disciplined",
+    "tactics": {
+      "maneuver": "flank",
+      "rangePolicy": "standoff",
+      "chargePolicy": "last_resort"
+    },
     "special": ["cover", "grenade_safety", "elite_awareness"]
   },
   {
     "id": "wolf_pack",
-    "displayName": "Wolf Pack",
+    "displayName": "Pack Encirclement",
     "targetPriority": "isolated",
     "coverSeeking": 0,
     "aggression": 0.84,
     "flankPreference": 0.76,
     "moraleStyle": "animal",
+    "tactics": {
+      "maneuver": "encircle",
+      "rangePolicy": "close",
+      "chargePolicy": "coordinated"
+    },
     "special": ["pack_flank", "prefer_wounded"]
   },
   {
     "id": "bear_charge",
-    "displayName": "Bear Charge",
+    "displayName": "Defensive Bear Response",
     "targetPriority": "nearest",
     "coverSeeking": 0,
     "aggression": 0.94,
     "flankPreference": 0.04,
     "moraleStyle": "animal",
+    "tactics": {
+      "maneuver": "defend",
+      "rangePolicy": "close",
+      "chargePolicy": "immediate"
+    },
     "special": ["fear", "shock_charge"]
   },
   {
     "id": "elephant_trample",
-    "displayName": "Elephant Trample",
+    "displayName": "Elephant Herd Defense",
     "targetPriority": "cluster",
     "coverSeeking": 0,
     "aggression": 0.74,
     "flankPreference": 0.08,
     "moraleStyle": "animal",
+    "tactics": {
+      "maneuver": "defend",
+      "rangePolicy": "close",
+      "chargePolicy": "coordinated"
+    },
     "special": ["trample", "rampage", "fear"]
   },
   {
     "id": "warlord",
-    "displayName": "Dark Space Warlord",
+    "displayName": "Telekinetic Assault",
     "targetPriority": "cluster",
     "coverSeeking": 0.1,
     "aggression": 0.9,
     "flankPreference": 0.18,
     "moraleStyle": "fearless",
+    "tactics": {
+      "maneuver": "direct",
+      "rangePolicy": "close",
+      "chargePolicy": "coordinated"
+    },
     "special": ["fear_aura", "deflection", "telekinetic_throw"]
   },
   {
     "id": "powered_armor",
-    "displayName": "Powered Armor",
+    "displayName": "Powered Armor Standoff",
     "targetPriority": "cluster",
     "coverSeeking": 0.18,
     "aggression": 0.74,
     "flankPreference": 0.34,
     "moraleStyle": "disciplined",
+    "tactics": {
+      "maneuver": "flank",
+      "rangePolicy": "standoff",
+      "chargePolicy": "last_resort"
+    },
     "special": ["flight_burst", "missiles", "maintain_range"]
   },
   {
     "id": "android",
-    "displayName": "Combat Android",
+    "displayName": "Methodical Android Advance",
     "targetPriority": "threat",
     "coverSeeking": 0.36,
     "aggression": 0.66,
     "flankPreference": 0.18,
     "moraleStyle": "fearless",
+    "tactics": {
+      "maneuver": "cohesive",
+      "rangePolicy": "standoff",
+      "chargePolicy": "last_resort"
+    },
     "special": ["no_morale", "threat_priority"]
   }
 ]

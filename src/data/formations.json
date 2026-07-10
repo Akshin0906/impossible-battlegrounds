@@ -43,7 +43,7 @@
   },
   {
     "id": "wedge",
-    "displayName": "Wedge",
+    "displayName": "Dismounted Wedge",
     "allowedUnitTypeIds": ["medieval_knight"],
     "spacing": 1.5,
     "widthPreference": "wedge",
@@ -57,7 +57,7 @@
   },
   {
     "id": "loose_charge",
-    "displayName": "Loose Charge",
+    "displayName": "Loose Assault",
     "allowedUnitTypeIds": ["medieval_knight"],
     "spacing": 2.0,
     "widthPreference": "loose",
@@ -267,7 +267,7 @@
   },
   {
     "id": "direct_charge",
-    "displayName": "Direct Charge",
+    "displayName": "Defensive Front",
     "allowedUnitTypeIds": ["grizzly_bear"],
     "spacing": 3.5,
     "widthPreference": "wide",
@@ -281,7 +281,7 @@
   },
   {
     "id": "scattered_charge",
-    "displayName": "Scattered Charge",
+    "displayName": "Scattered Defense",
     "allowedUnitTypeIds": ["grizzly_bear", "african_elephant"],
     "spacing": 5.0,
     "widthPreference": "loose",
@@ -295,7 +295,7 @@
   },
   {
     "id": "direct_line",
-    "displayName": "Direct Line",
+    "displayName": "Herd Front",
     "allowedUnitTypeIds": ["african_elephant"],
     "spacing": 5.5,
     "widthPreference": "wide",

@@ -1,1 +1,1 @@
-export const CONTENT_VERSION = "ib-content-v1.0.0";
+export const CONTENT_VERSION = "ib-content-v1.1.0";

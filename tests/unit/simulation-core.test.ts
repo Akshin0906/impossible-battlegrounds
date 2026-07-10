@@ -36,9 +36,9 @@ const REQUIRED_UNIT_IDS = [
 const REQUIRED_TERRAIN_IDS = ["open_field", "forest", "urban_blocks", "rocky_hills"] as const;
 
 const EXPECTED_RESULT_HASHES = {
-  infantryVsWolvesAlpha: "563a2091",
-  infantryVsWolvesBeta: "5b87f4e4",
-  androidVsBears: "acf9da5f",
+  infantryVsWolvesAlpha: "aa4d4a87",
+  infantryVsWolvesBeta: "f5be157d",
+  androidVsBears: "66ca30bc",
 } as const;
 
 const infantryVsWolvesDraft = (
@@ -296,6 +296,26 @@ describe("simulation core verification", () => {
 
     expect(validateContentRegistry(invalidRegistry)).toContain(
       "army_rifleman_no_grenades references missing weapon 'missing_test_weapon'",
+    );
+  });
+
+  it("rejects invalid tactical doctrine fields", () => {
+    const invalidProfiles = registry.aiProfiles.map((profile) =>
+      profile.id === "historical_formation"
+        ? {
+            ...profile,
+            tactics: { ...profile.tactics, maneuver: "unsupported_mob_rush" as never },
+          }
+        : profile,
+    );
+    const invalidRegistry: ContentRegistry = {
+      ...registry,
+      aiProfiles: invalidProfiles,
+      aiProfileMap: new Map(invalidProfiles.map((profile) => [profile.id, profile])),
+    };
+
+    expect(validateContentRegistry(invalidRegistry)).toContain(
+      "historical_formation has invalid tactical maneuver",
     );
   });
 

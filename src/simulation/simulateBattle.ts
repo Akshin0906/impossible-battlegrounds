@@ -53,7 +53,7 @@ const SAMPLE_TICKS = 2;
 const MAX_TICKS = 6000;
 const NO_PROGRESS_CHECK_TICKS = 50;
 const NO_PROGRESS_CHECK_LIMIT = 8;
-const NO_TACTICAL_PROGRESS_CHECK_LIMIT = 36;
+const NO_TACTICAL_PROGRESS_CHECK_LIMIT = 8;
 const NO_MEANINGFUL_PROGRESS_TICKS = NO_PROGRESS_CHECK_TICKS * NO_PROGRESS_CHECK_LIMIT;
 const NO_TACTICAL_PROGRESS_TICKS = NO_PROGRESS_CHECK_TICKS * NO_TACTICAL_PROGRESS_CHECK_LIMIT;
 const keyFactorNumberFormatter = new Intl.NumberFormat("en-US", {
@@ -93,15 +93,64 @@ type SimUnit = UnitFinalState & {
   initialHealth: number;
   squadInitialCount: number;
   rampageAlerted: boolean;
+  squadOrdinal: number;
+  formationSlot: { depth: number; lateral: number };
+  formationHandedness: -1 | 1;
+  maneuverTeam: 0 | 1;
 };
+
+type TacticalPhase =
+  | "holding"
+  | "advancing"
+  | "bounding"
+  | "flanking"
+  | "encircling"
+  | "withdrawing"
+  | "regrouping"
+  | "charging"
+  | "engaging";
 
 type SquadRuntime = {
   id: string;
   armyId: ArmyId;
+  chunkIndex: number;
   unitTypeId: string;
   formationId: string;
   initialCount: number;
   formationBroken: boolean;
+  definition: UnitDefinition;
+  formation: FormationDefinition;
+  aiProfile: AiProfileDefinition;
+  memberIndexes: number[];
+  anchor: Vec3;
+  facingPoint: Vec3;
+  phase: TacticalPhase;
+  objectiveSquadId?: string;
+  flankSide: -1 | 1;
+  activeManeuverTeam: 0 | 1;
+  lastBoundTick: number;
+  committedCharge: boolean;
+};
+
+type SquadSnapshot = {
+  id: string;
+  armyId: ArmyId;
+  centroid: Vec3;
+  effectiveMemberIndexes: number[];
+  casualtyRatio: number;
+  averageSuppression: number;
+  averageSlotError: number;
+  hasRanged: boolean;
+  rangedEffectiveRange: number;
+  underAttack: boolean;
+};
+
+type TacticalDirective = {
+  destination?: Vec3;
+  moveFirst: boolean;
+  mayFire: boolean;
+  speedModifier: number;
+  action: "advancing" | "repositioning" | "charging" | "waiting";
 };
 
 type AmmoMetric = {
@@ -592,21 +641,45 @@ const instantiateArmy = (
     const loadout = resolveRuntimeLoadout(registry.loadoutMap.get(squad.loadoutId)!, squad);
     const formation = registry.formationMap.get(squad.formationId)!;
     const aiProfile = registry.aiProfileMap.get(definition.aiProfile)!;
-    const squadRuntime: SquadRuntime = {
-      id: squad.normalizedId,
-      armyId,
-      unitTypeId: squad.unitTypeId,
-      formationId: squad.formationId,
-      initialCount: squad.count,
-      formationBroken: false,
-    };
-    squads.push(squadRuntime);
     const baseZ = roleLane(squad.deploymentRole, squadOrdinal, armyId);
     const baseX =
       frontX -
       directionToEnemy *
         (roleDepth(squad.deploymentRole) +
           roleChunkDepth(squad.deploymentRole, squadOrdinal, formation, definition));
+    const anchor = findOpenPosition(terrain, {
+      x: baseX,
+      y: terrainHeightAt(terrain.definition, baseX, baseZ),
+      z: baseZ,
+    });
+    const explicitFlankSide =
+      formation.id === "flank_left" ? -1 : formation.id === "flank_right" ? 1 : undefined;
+    const squadRuntime: SquadRuntime = {
+      id: squad.normalizedId,
+      armyId,
+      chunkIndex: squad.chunkIndex,
+      unitTypeId: squad.unitTypeId,
+      formationId: squad.formationId,
+      initialCount: squad.count,
+      formationBroken: false,
+      definition,
+      formation,
+      aiProfile,
+      memberIndexes: [],
+      anchor,
+      facingPoint: {
+        x: -baseX,
+        y: terrainHeightAt(terrain.definition, -baseX, baseZ),
+        z: baseZ,
+      },
+      phase: "holding",
+      flankSide:
+        explicitFlankSide ?? (baseZ < 0 || (baseZ === 0 && squadOrdinal % 2 === 0) ? -1 : 1),
+      activeManeuverTeam: 0,
+      lastBoundTick: 0,
+      committedCharge: false,
+    };
+    squads.push(squadRuntime);
     for (let index = 0; index < squad.count; index += 1) {
       const offset = formationOffset(index, squad.count, formation, directionToEnemy);
       const x = baseX + offset.x;
@@ -638,6 +711,7 @@ const instantiateArmy = (
               ? -0.25
               : 0;
       const id = `${armyId}-U${String(currentIndex).padStart(4, "0")}`;
+      squadRuntime.memberIndexes.push(currentIndex);
       units.push({
         index: currentIndex,
         id,
@@ -678,6 +752,13 @@ const instantiateArmy = (
         initialHealth: definition.baseHealth,
         squadInitialCount: squad.count,
         rampageAlerted: false,
+        squadOrdinal: index,
+        formationSlot: {
+          depth: -offset.x * directionToEnemy,
+          lateral: offset.z,
+        },
+        formationHandedness: directionToEnemy,
+        maneuverTeam: (index % 2) as 0 | 1,
       });
       currentIndex += 1;
     }
@@ -803,6 +884,7 @@ const findTarget = (
   unit: SimUnit,
   units: SimUnit[],
   terrain: RuntimeTerrain,
+  preferredSquadId?: string,
 ): SimUnit | undefined => {
   let best: SimUnit | undefined;
   let bestScore = Number.POSITIVE_INFINITY;
@@ -811,6 +893,9 @@ const findTarget = (
       continue;
     }
     const distanceSquared = distanceSq2(unit.position, candidate.position);
+    if (preferredSquadId && candidate.squadId !== preferredSquadId && distanceSquared > 30 * 30) {
+      continue;
+    }
     if (distanceSquared > 700 * 700) {
       continue;
     }
@@ -1601,79 +1686,595 @@ const movementSpeed = (unit: SimUnit, terrain: RuntimeTerrain): number => {
   );
 };
 
-const preferredEngagementRange = (unit: SimUnit): number => {
-  const ranged = unit.weaponRuntimes
-    .filter(
-      (runtime) =>
-        runtime.weapon.rangeMax > 2 && runtime.weapon.magazineSize > 0 && runtime.ammoRemaining > 0,
-    )
-    .sort((a, b) => b.weapon.rangeEffective - a.weapon.rangeEffective)[0];
-  if (!ranged) {
-    return 1.4;
+const formationPositionFor = (
+  unit: SimUnit,
+  squad: SquadRuntime,
+  terrain: RuntimeTerrain,
+): Vec3 => {
+  const dx = squad.facingPoint.x - squad.anchor.x;
+  const dz = squad.facingPoint.z - squad.anchor.z;
+  const length = Math.sqrt(dx * dx + dz * dz) || 1;
+  const forwardX = dx / length;
+  const forwardZ = dz / length;
+  const lateralX = -forwardZ * unit.formationHandedness;
+  const lateralZ = forwardX * unit.formationHandedness;
+  const x =
+    squad.anchor.x - forwardX * unit.formationSlot.depth + lateralX * unit.formationSlot.lateral;
+  const z =
+    squad.anchor.z - forwardZ * unit.formationSlot.depth + lateralZ * unit.formationSlot.lateral;
+  return clampToTerrain(terrain, {
+    x,
+    y: terrainHeightAt(terrain.definition, x, z),
+    z,
+  });
+};
+
+const buildSquadSnapshots = (
+  squads: Map<string, SquadRuntime>,
+  units: SimUnit[],
+  terrain: RuntimeTerrain,
+  time: number,
+): Map<string, SquadSnapshot> => {
+  const snapshots = new Map<string, SquadSnapshot>();
+  for (const squad of [...squads.values()].sort((a, b) => a.id.localeCompare(b.id))) {
+    const effectiveMemberIndexes = squad.memberIndexes.filter((index) =>
+      isCombatEffective(units[index]!),
+    );
+    const members = effectiveMemberIndexes.map((index) => units[index]!);
+    const divisor = Math.max(1, members.length);
+    const centroid = quantizeVec3(
+      members.length > 0
+        ? {
+            x: members.reduce((total, unit) => total + unit.position.x, 0) / divisor,
+            y: members.reduce((total, unit) => total + unit.position.y, 0) / divisor,
+            z: members.reduce((total, unit) => total + unit.position.z, 0) / divisor,
+          }
+        : squad.anchor,
+    );
+    let rangedEffectiveRange = 0;
+    for (const member of members) {
+      for (const runtime of member.weaponRuntimes) {
+        if (
+          runtime.weapon.rangeMax > 2 &&
+          runtime.weapon.magazineSize > 0 &&
+          runtime.ammoRemaining > 0
+        ) {
+          rangedEffectiveRange = Math.max(rangedEffectiveRange, runtime.weapon.rangeEffective);
+        }
+      }
+    }
+    const averageSlotError =
+      members.reduce(
+        (total, member) =>
+          total + distance2(member.position, formationPositionFor(member, squad, terrain)),
+        0,
+      ) / divisor;
+    snapshots.set(squad.id, {
+      id: squad.id,
+      armyId: squad.armyId,
+      centroid,
+      effectiveMemberIndexes,
+      casualtyRatio: 1 - members.length / Math.max(1, squad.initialCount),
+      averageSuppression:
+        members.reduce((total, member) => total + member.suppression, 0) / divisor,
+      averageSlotError,
+      hasRanged: rangedEffectiveRange > 0,
+      rangedEffectiveRange,
+      underAttack: members.some((member) => time - member.lastDamageTime <= 8),
+    });
   }
-  const aggressionCloseFactor = clamp(0.9 - unit.aiProfile.aggression * 0.22, 0.62, 0.9);
-  return clamp(
-    ranged.weapon.rangeEffective * aggressionCloseFactor,
-    Math.min(8, ranged.weapon.rangeMax),
-    ranged.weapon.rangeMax * 0.88,
+  return snapshots;
+};
+
+const selectSquadObjective = (
+  squad: SquadRuntime,
+  snapshot: SquadSnapshot,
+  snapshots: Map<string, SquadSnapshot>,
+): SquadSnapshot | undefined => {
+  const retained = squad.objectiveSquadId ? snapshots.get(squad.objectiveSquadId) : undefined;
+  if (retained && retained.effectiveMemberIndexes.length > 0) {
+    return retained;
+  }
+  let best: SquadSnapshot | undefined;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const candidate of [...snapshots.values()].sort((a, b) => a.id.localeCompare(b.id))) {
+    if (candidate.armyId === squad.armyId || candidate.effectiveMemberIndexes.length === 0) {
+      continue;
+    }
+    let score = distanceSq2(snapshot.centroid, candidate.centroid);
+    if (squad.aiProfile.targetPriority === "wounded") {
+      score -= candidate.casualtyRatio * 1800;
+    }
+    if (squad.aiProfile.targetPriority === "threat" && candidate.hasRanged) {
+      score -= 900 + candidate.rangedEffectiveRange;
+    }
+    if (squad.aiProfile.targetPriority === "cluster") {
+      score -= candidate.effectiveMemberIndexes.length * 130;
+    }
+    if (squad.aiProfile.targetPriority === "isolated") {
+      let nearestSupportDistance = 160;
+      for (const ally of snapshots.values()) {
+        if (
+          ally.armyId === candidate.armyId &&
+          ally.id !== candidate.id &&
+          ally.effectiveMemberIndexes.length > 0
+        ) {
+          nearestSupportDistance = Math.min(
+            nearestSupportDistance,
+            distance2(candidate.centroid, ally.centroid),
+          );
+        }
+      }
+      score -= nearestSupportDistance * 18 + candidate.casualtyRatio * 1600;
+    }
+    if (score < bestScore || (score === bestScore && candidate.id < (best?.id ?? "~"))) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+};
+
+const preferredSquadRange = (squad: SquadRuntime, snapshot: SquadSnapshot): number => {
+  if (!snapshot.hasRanged || squad.aiProfile.tactics.rangePolicy === "close") {
+    return 0;
+  }
+  const aggression = squad.aiProfile.aggression;
+  if (squad.aiProfile.tactics.rangePolicy === "standoff") {
+    return Math.min(
+      snapshot.rangedEffectiveRange * (0.72 + (1 - aggression) * 0.12),
+      140 + (1 - aggression) * 80,
+    );
+  }
+  return Math.min(
+    snapshot.rangedEffectiveRange * (0.55 + (1 - aggression) * 0.15),
+    90 + (1 - aggression) * 100,
   );
 };
 
-const updateMovement = (
-  unit: SimUnit,
-  target: SimUnit,
-  terrain: RuntimeTerrain,
-  options: { forceContact?: boolean } = {},
-): void => {
-  const distance = distance2(unit.position, target.position);
-  const hasRanged = hasUsableRangedWeapon(unit);
-  const preferredRange = preferredEngagementRange(unit);
-  const forceContact = options.forceContact === true;
-  const speed = movementSpeed(unit, terrain) * TICK_SECONDS;
-  const coverWanted =
-    unit.aiProfile.coverSeeking > 0.4 &&
-    hasRanged &&
-    !forceContact &&
-    terrain.coverNodes.length > 0 &&
-    distance < 260;
-  if (coverWanted) {
-    const cover = nearestCover(
-      terrain,
-      unit.position,
-      target.position,
-      34 + unit.aiProfile.coverSeeking * 34,
-    );
-    if (cover && distance2(unit.position, cover.position) > 2.2) {
-      unit.position = moveTowardOpen(terrain, unit.position, cover.position, speed * 0.95);
-      unit.rotationY = headingTo(unit.position, target.position);
-      unit.coverQuality = Math.max(0, unit.coverQuality - 0.02);
-      unit.currentAction = "seeking_cover";
-      return;
-    }
-    if (cover) {
-      unit.coverQuality = clamp(cover.coverQuality, 0, 0.85);
-    }
-  } else {
-    unit.coverQuality = Math.max(0, unit.coverQuality - 0.02);
+const chargeGateFor = (squad: SquadRuntime): number => {
+  switch (squad.unitTypeId) {
+    case "roman_legionary":
+      return 8;
+    case "medieval_knight":
+      return 14;
+    case "samurai":
+      return 9;
+    case "wolf":
+      return 11;
+    case "grizzly_bear":
+      return 18;
+    case "african_elephant":
+      return 24;
+    case "dark_space_warlord":
+      return 16;
+    default:
+      return 7;
   }
-  if (
-    forceContact ||
-    !hasRanged ||
-    distance > preferredRange ||
-    unit.definition.category === "animal"
-  ) {
-    unit.position = moveTowardOpen(terrain, unit.position, target.position, speed);
-    unit.rotationY = headingTo(unit.position, target.position);
-    unit.currentAction =
-      unit.definition.traits.includes("charge") ||
-      unit.definition.traits.includes("shock_charge") ||
-      unit.definition.traits.includes("trample")
-        ? "charging"
-        : "advancing";
+};
+
+const setTacticalPhase = (
+  squad: SquadRuntime,
+  phase: TacticalPhase,
+  tick: number,
+  time: number,
+  events: BattleEvent[],
+): void => {
+  if (squad.phase === phase) {
     return;
   }
-  unit.rotationY = headingTo(unit.position, target.position);
-  unit.currentAction = "firing";
+  squad.phase = phase;
+  if (
+    squad.chunkIndex === 0 &&
+    ["bounding", "flanking", "encircling", "withdrawing", "regrouping", "charging"].includes(phase)
+  ) {
+    const label: Record<string, string> = {
+      bounding: "began a bounding advance with a base-of-fire element",
+      flanking: "began a covered flank",
+      encircling: "spread to encircle an isolated target",
+      withdrawing:
+        squad.definition.category === "modern"
+          ? "began an orderly break contact"
+          : "withdrew from a distant threat",
+      regrouping: "regrouped around its formation anchor",
+      charging: "committed to a short coordinated assault",
+    };
+    events.push({
+      time,
+      tick,
+      type: "major_alert",
+      squadId: squad.id,
+      armyId: squad.armyId,
+      position: squad.anchor,
+      message: `${squad.definition.displayName} squad ${label[phase]}.`,
+    });
+  }
+};
+
+const pointAwayFrom = (
+  origin: Vec3,
+  threat: Vec3,
+  distance: number,
+  terrain: RuntimeTerrain,
+): Vec3 => {
+  const dx = origin.x - threat.x;
+  const dz = origin.z - threat.z;
+  const length = Math.sqrt(dx * dx + dz * dz) || 1;
+  return clampToTerrain(terrain, {
+    x: origin.x + (dx / length) * distance,
+    y: origin.y,
+    z: origin.z + (dz / length) * distance,
+  });
+};
+
+const flankWaypointFor = (
+  squad: SquadRuntime,
+  snapshot: SquadSnapshot,
+  objective: SquadSnapshot,
+  preferredRange: number,
+  terrain: RuntimeTerrain,
+): Vec3 => {
+  const dx = objective.centroid.x - snapshot.centroid.x;
+  const dz = objective.centroid.z - snapshot.centroid.z;
+  const length = Math.sqrt(dx * dx + dz * dz) || 1;
+  const forwardX = dx / length;
+  const forwardZ = dz / length;
+  const flankDistance = 18 + squad.aiProfile.flankPreference * 42;
+  const standOff = Math.max(18, preferredRange);
+  return clampToTerrain(terrain, {
+    x: objective.centroid.x - forwardX * standOff - forwardZ * squad.flankSide * flankDistance,
+    y: objective.centroid.y,
+    z: objective.centroid.z - forwardZ * standOff + forwardX * squad.flankSide * flankDistance,
+  });
+};
+
+const updateSquadTactics = (
+  squads: Map<string, SquadRuntime>,
+  units: SimUnit[],
+  terrain: RuntimeTerrain,
+  time: number,
+  tick: number,
+  events: BattleEvent[],
+): Map<string, SquadSnapshot> => {
+  const snapshots = buildSquadSnapshots(squads, units, terrain, time);
+  for (const squad of [...squads.values()].sort((a, b) => a.id.localeCompare(b.id))) {
+    const snapshot = snapshots.get(squad.id)!;
+    if (snapshot.effectiveMemberIndexes.length === 0) {
+      continue;
+    }
+    const objective = selectSquadObjective(squad, snapshot, snapshots);
+    if (!objective) {
+      setTacticalPhase(squad, "holding", tick, time, events);
+      continue;
+    }
+    squad.objectiveSquadId = objective.id;
+    squad.facingPoint = objective.centroid;
+    const distance = distance2(snapshot.centroid, objective.centroid);
+    const chargeGate = chargeGateFor(squad);
+    const profile = squad.aiProfile;
+    const hasRanged = snapshot.hasRanged;
+    const preferredRange = preferredSquadRange(squad, snapshot);
+    const minimumRange = preferredRange * 0.62;
+    const maximumRange = preferredRange * 1.15;
+    const objectiveVisible = hasLineOfSight(terrain, snapshot.centroid, objective.centroid);
+    const defensiveCounterchargeRange = squad.unitTypeId === "african_elephant" ? 72 : 55;
+    if (
+      profile.tactics.maneuver === "defend" &&
+      squad.committedCharge &&
+      distance > defensiveCounterchargeRange * 1.15
+    ) {
+      squad.committedCharge = false;
+    }
+    const orderedBreakContact =
+      squad.definition.category === "modern" && snapshot.casualtyRatio >= 0.6;
+    let nextPhase: TacticalPhase;
+
+    if (squad.committedCharge) {
+      nextPhase = distance <= chargeGate * 0.55 ? "engaging" : "charging";
+    } else if (orderedBreakContact) {
+      nextPhase = "withdrawing";
+    } else if (profile.tactics.maneuver === "defend") {
+      const isElephant = squad.unitTypeId === "african_elephant";
+      const avoidRange = isElephant ? 64 : 48;
+      if (
+        (snapshot.underAttack && distance <= defensiveCounterchargeRange) ||
+        distance <= chargeGate
+      ) {
+        squad.committedCharge = true;
+        nextPhase = "charging";
+      } else if (snapshot.underAttack) {
+        nextPhase = "withdrawing";
+      } else if (isElephant && snapshot.averageSlotError > squad.formation.spacing * 1.8) {
+        nextPhase = "regrouping";
+      } else if (distance < avoidRange) {
+        nextPhase = "withdrawing";
+      } else {
+        nextPhase = "holding";
+      }
+    } else if (!hasRanged || profile.tactics.rangePolicy === "close") {
+      const targetIsWeak = objective.casualtyRatio >= 0.25 || objective.averageSuppression >= 42;
+      const warlordCommit =
+        squad.unitTypeId === "dark_space_warlord" && targetIsWeak && distance <= 30;
+      const coordinatedCommit =
+        profile.tactics.chargePolicy !== "last_resort" && distance <= chargeGate;
+      if (warlordCommit || coordinatedCommit) {
+        squad.committedCharge = true;
+        nextPhase = "charging";
+      } else if (profile.tactics.maneuver === "encircle") {
+        if (distance <= chargeGate * 1.35) {
+          squad.committedCharge = true;
+          nextPhase = "charging";
+        } else {
+          nextPhase = "encircling";
+        }
+      } else if (profile.tactics.maneuver === "flank") {
+        nextPhase = "flanking";
+      } else if (
+        !squad.formationBroken &&
+        snapshot.averageSlotError > squad.formation.spacing * 2.6 &&
+        distance > chargeGate * 2
+      ) {
+        nextPhase = "regrouping";
+      } else {
+        nextPhase = "advancing";
+      }
+    } else if (distance < minimumRange) {
+      nextPhase = "withdrawing";
+    } else if (distance > maximumRange || !objectiveVisible) {
+      if (profile.tactics.maneuver === "bounding") {
+        nextPhase = "bounding";
+      } else if (profile.tactics.maneuver === "flank") {
+        nextPhase = "flanking";
+      } else {
+        nextPhase = "advancing";
+      }
+    } else if (
+      profile.tactics.maneuver === "flank" &&
+      Math.abs(snapshot.centroid.z - objective.centroid.z) < 18 + profile.flankPreference * 24
+    ) {
+      nextPhase = "flanking";
+    } else {
+      nextPhase = "holding";
+    }
+
+    const previousPhase = squad.phase;
+    setTacticalPhase(squad, nextPhase, tick, time, events);
+    const representative = units[snapshot.effectiveMemberIndexes[0]!]!;
+    const anchorStep = movementSpeed(representative, terrain) * TICK_SECONDS;
+    if (nextPhase === "advancing") {
+      squad.anchor = moveTowardOpen(
+        terrain,
+        squad.anchor,
+        objective.centroid,
+        anchorStep * (squad.unitTypeId === "combat_android" ? 0.52 : 0.6),
+      );
+    } else if (nextPhase === "bounding") {
+      const activeTeamIndexes = snapshot.effectiveMemberIndexes.filter(
+        (index) => units[index]!.maneuverTeam === squad.activeManeuverTeam,
+      );
+      const averageTeamSlotError =
+        activeTeamIndexes.reduce(
+          (total, index) =>
+            total +
+            distance2(units[index]!.position, formationPositionFor(units[index]!, squad, terrain)),
+          0,
+        ) / Math.max(1, activeTeamIndexes.length);
+      const boundTicks = squad.unitTypeId === "us_marine" ? 8 : 10;
+      const teamReady =
+        activeTeamIndexes.length === 0 ||
+        averageTeamSlotError <= Math.max(2.2, squad.formation.spacing * 0.7);
+      if (previousPhase !== "bounding" || (teamReady && tick - squad.lastBoundTick >= boundTicks)) {
+        if (previousPhase === "bounding") {
+          squad.activeManeuverTeam = squad.activeManeuverTeam === 0 ? 1 : 0;
+        }
+        squad.lastBoundTick = tick;
+        const boundDistance = squad.unitTypeId === "us_marine" ? 9 : 7;
+        const boundTarget = objectiveVisible
+          ? objective.centroid
+          : clampToTerrain(terrain, {
+              x: objective.centroid.x,
+              y: objective.centroid.y,
+              z: objective.centroid.z + squad.flankSide * 16,
+            });
+        squad.anchor = moveTowardOpen(terrain, squad.anchor, boundTarget, boundDistance);
+      }
+    } else if (nextPhase === "flanking") {
+      squad.anchor = moveTowardOpen(
+        terrain,
+        squad.anchor,
+        flankWaypointFor(squad, snapshot, objective, preferredRange, terrain),
+        anchorStep * 0.84,
+      );
+    } else if (nextPhase === "withdrawing") {
+      squad.anchor = moveTowardOpen(
+        terrain,
+        squad.anchor,
+        pointAwayFrom(squad.anchor, objective.centroid, 20, terrain),
+        anchorStep * 0.88,
+      );
+    } else if (nextPhase === "regrouping" && previousPhase !== "regrouping") {
+      squad.anchor = snapshot.centroid;
+    }
+  }
+  return snapshots;
+};
+
+const meleeReachFor = (unit: SimUnit): number =>
+  unit.weaponRuntimes.reduce((best, runtime) => Math.max(best, runtime.weapon.meleeReach), 0);
+
+const encirclePositionFor = (
+  unit: SimUnit,
+  squad: SquadRuntime,
+  objective: SquadSnapshot,
+  terrain: RuntimeTerrain,
+): Vec3 => {
+  const dx = objective.centroid.x - unit.position.x;
+  const dz = objective.centroid.z - unit.position.z;
+  const length = Math.sqrt(dx * dx + dz * dz) || 1;
+  const forwardX = dx / length;
+  const forwardZ = dz / length;
+  const localSide = unit.squadOrdinal % 2 === 0 ? squad.flankSide : -squad.flankSide;
+  const separation = 5 + (unit.squadOrdinal % 3) * 2.2;
+  return clampToTerrain(terrain, {
+    x: objective.centroid.x - forwardX * 3 - forwardZ * localSide * separation,
+    y: objective.centroid.y,
+    z: objective.centroid.z - forwardZ * 3 + forwardX * localSide * separation,
+  });
+};
+
+const tacticalDirectiveFor = (
+  unit: SimUnit,
+  squad: SquadRuntime,
+  snapshots: Map<string, SquadSnapshot>,
+  contactTarget: SimUnit | undefined,
+  terrain: RuntimeTerrain,
+): TacticalDirective => {
+  const objective = squad.objectiveSquadId ? snapshots.get(squad.objectiveSquadId) : undefined;
+  const formationDestination = formationPositionFor(unit, squad, terrain);
+  if (!objective) {
+    return { moveFirst: false, mayFire: false, speedModifier: 1, action: "waiting" };
+  }
+  if (squad.phase === "bounding") {
+    if (unit.maneuverTeam !== squad.activeManeuverTeam) {
+      return { moveFirst: false, mayFire: true, speedModifier: 1, action: "waiting" };
+    }
+    if (
+      distance2(unit.position, formationDestination) <= Math.max(1.4, squad.formation.spacing * 0.4)
+    ) {
+      return { moveFirst: false, mayFire: true, speedModifier: 1, action: "waiting" };
+    }
+    return {
+      destination: formationDestination,
+      moveFirst: true,
+      mayFire: false,
+      speedModifier: squad.unitTypeId === "us_marine" ? 0.96 : 0.82,
+      action: "repositioning",
+    };
+  }
+  if (squad.phase === "encircling") {
+    return {
+      destination: encirclePositionFor(unit, squad, objective, terrain),
+      moveFirst: true,
+      mayFire: false,
+      speedModifier: 0.9,
+      action: "repositioning",
+    };
+  }
+  if (squad.phase === "flanking" || squad.phase === "withdrawing") {
+    const arrived =
+      distance2(unit.position, formationDestination) <=
+      Math.max(1.4, squad.formation.spacing * 0.4);
+    const canShootWhileMoving =
+      hasUsableRangedWeapon(unit) &&
+      (squad.phase === "withdrawing" || unit.definition.id === "powered_armor_champion");
+    if (arrived) {
+      return { moveFirst: false, mayFire: true, speedModifier: 1, action: "waiting" };
+    }
+    return {
+      destination: formationDestination,
+      moveFirst: !canShootWhileMoving,
+      mayFire: canShootWhileMoving,
+      speedModifier: squad.unitTypeId === "powered_armor_champion" ? 1.12 : 0.88,
+      action: "repositioning",
+    };
+  }
+  if (squad.phase === "regrouping") {
+    if (
+      distance2(unit.position, formationDestination) <= Math.max(1.4, squad.formation.spacing * 0.4)
+    ) {
+      return { moveFirst: false, mayFire: true, speedModifier: 1, action: "waiting" };
+    }
+    return {
+      destination: formationDestination,
+      moveFirst: true,
+      mayFire: false,
+      speedModifier: 0.72,
+      action: "repositioning",
+    };
+  }
+  if (squad.phase === "charging") {
+    const destination = contactTarget?.position ?? objective.centroid;
+    const atMelee =
+      contactTarget !== undefined &&
+      distance2(unit.position, contactTarget.position) <= meleeReachFor(unit) + 0.3;
+    return {
+      destination,
+      moveFirst: !atMelee,
+      mayFire: atMelee,
+      speedModifier: 1.08,
+      action: "charging",
+    };
+  }
+  if (squad.phase === "engaging") {
+    return {
+      destination: contactTarget?.position ?? objective.centroid,
+      moveFirst: false,
+      mayFire: true,
+      speedModifier: 1,
+      action: "advancing",
+    };
+  }
+  if (squad.phase === "holding") {
+    if (
+      unit.aiProfile.coverSeeking > 0.4 &&
+      hasUsableRangedWeapon(unit) &&
+      unit.coverQuality < 0.15 &&
+      terrain.coverNodes.length > 0 &&
+      distance2(unit.position, objective.centroid) < 260
+    ) {
+      const retainedCover = unit.desiredCover;
+      const cover = retainedCover
+        ? terrain.coverNodes.find((node) => distance2(node.position, retainedCover) < 0.5)
+        : nearestCover(
+            terrain,
+            unit.position,
+            objective.centroid,
+            24 + unit.aiProfile.coverSeeking * 30,
+          );
+      if (cover && distance2(unit.position, cover.position) > 2.2) {
+        unit.desiredCover = cover.position;
+        return {
+          destination: cover.position,
+          moveFirst: true,
+          mayFire: false,
+          speedModifier: 0.84,
+          action: "repositioning",
+        };
+      }
+      if (cover) {
+        unit.coverQuality = clamp(cover.coverQuality, 0, 0.85);
+      }
+    }
+    return { moveFirst: false, mayFire: true, speedModifier: 1, action: "waiting" };
+  }
+  const closeApproach = unit.aiProfile.tactics.rangePolicy === "close";
+  const direct = unit.aiProfile.tactics.maneuver === "direct" || squad.formationBroken;
+  const rangedSkirmish = hasUsableRangedWeapon(unit) && unit.definition.id === "samurai";
+  return {
+    destination: direct ? objective.centroid : formationDestination,
+    moveFirst: !closeApproach && !rangedSkirmish,
+    mayFire: closeApproach || rangedSkirmish,
+    speedModifier: closeApproach ? 0.82 : 0.78,
+    action: rangedSkirmish ? "repositioning" : "advancing",
+  };
+};
+
+const applyTacticalMovement = (
+  unit: SimUnit,
+  squad: SquadRuntime,
+  directive: TacticalDirective,
+  terrain: RuntimeTerrain,
+): void => {
+  if (!directive.destination) {
+    unit.currentAction = directive.action;
+    unit.rotationY = headingTo(unit.position, squad.facingPoint);
+    return;
+  }
+  const speed = movementSpeed(unit, terrain) * TICK_SECONDS * directive.speedModifier;
+  unit.position = moveTowardOpen(terrain, unit.position, directive.destination, speed);
+  unit.rotationY = headingTo(unit.position, squad.facingPoint);
+  unit.coverQuality = Math.max(0, unit.coverQuality - 0.02);
+  unit.currentAction = directive.action;
 };
 
 const STAMINA_DELTA_BY_ACTION: Partial<Record<UnitAction, number>> = {
@@ -1714,6 +2315,8 @@ const fleeFromBattle = (unit: SimUnit, units: SimUnit[], terrain: RuntimeTerrain
 const processUnit = (
   unit: SimUnit,
   units: SimUnit[],
+  squads: Map<string, SquadRuntime>,
+  snapshots: Map<string, SquadSnapshot>,
   terrain: RuntimeTerrain,
   time: number,
   events: BattleEvent[],
@@ -1776,47 +2379,100 @@ const processUnit = (
     return;
   }
   updateReloads(unit, time, metrics);
-  const target = findTarget(unit, units, terrain);
+  const squad = squads.get(unit.squadId)!;
+  const target = findTarget(unit, units, terrain, squad.objectiveSquadId);
   const contactTarget = target ?? findNearestActiveEnemy(unit, units);
   unit.targetUnitIndex = contactTarget?.index;
-  if (!target) {
-    if (contactTarget) {
-      updateMovement(unit, contactTarget, terrain, { forceContact: true });
-    } else {
-      unit.currentAction = "waiting";
-    }
+  const directive = tacticalDirectiveFor(unit, squad, snapshots, contactTarget, terrain);
+  if (directive.moveFirst) {
+    applyTacticalMovement(unit, squad, directive, terrain);
     if (wasDeadAtTurnStart) {
       unit.currentAction = "dead";
     }
     return;
   }
-  const distance = distance2(unit.position, target.position);
-  const nearbyFear = target.definition.fear + target.fearBoost;
-  if (nearbyFear > 30 && distance < 34) {
-    metrics.fearEvents += nearbyFear > 60 ? 1 : 0;
-    applyMoraleLoss(unit, nearbyFear * 0.012, time, events, metrics);
-  }
-  const weapon = chooseWeapon(unit, target, units, distance, time);
-  if (weapon) {
-    const fired = fireWeapon(unit, target, weapon, units, terrain, time, events, metrics, rngs);
-    if (fired) {
-      if (weapon.weapon.rangeMax > 2 && distance <= weapon.weapon.rangeEffective) {
-        metrics.effectiveRangeTicks[unit.armyId] += 1;
-        metrics.effectiveRangeSum[unit.armyId] += distance;
-        metrics.effectiveRangeSamples[unit.armyId] += 1;
+  if (target && directive.mayFire) {
+    const distance = distance2(unit.position, target.position);
+    const nearbyFear = target.definition.fear + target.fearBoost;
+    if (nearbyFear > 30 && distance < 34) {
+      metrics.fearEvents += nearbyFear > 60 ? 1 : 0;
+      applyMoraleLoss(unit, nearbyFear * 0.012, time, events, metrics);
+    }
+    const weapon = chooseWeapon(unit, target, units, distance, time);
+    if (weapon) {
+      const fired = fireWeapon(unit, target, weapon, units, terrain, time, events, metrics, rngs);
+      if (fired) {
+        if (weapon.weapon.rangeMax > 2 && distance <= weapon.weapon.rangeEffective) {
+          metrics.effectiveRangeTicks[unit.armyId] += 1;
+          metrics.effectiveRangeSum[unit.armyId] += distance;
+          metrics.effectiveRangeSamples[unit.armyId] += 1;
+        }
+        if (unit.coverQuality > 0.15 && weapon.weapon.rangeMax > 2) {
+          metrics.coverFireTicks[unit.armyId] += 1;
+        }
+        if (wasDeadAtTurnStart) {
+          unit.currentAction = "dead";
+        }
+        return;
       }
-      if (unit.coverQuality > 0.15 && weapon.weapon.rangeMax > 2) {
-        metrics.coverFireTicks[unit.armyId] += 1;
-      }
-      if (wasDeadAtTurnStart) {
-        unit.currentAction = "dead";
-      }
-      return;
     }
   }
-  updateMovement(unit, target, terrain);
+  applyTacticalMovement(unit, squad, directive, terrain);
   if (wasDeadAtTurnStart) {
     unit.currentAction = "dead";
+  }
+};
+
+const updateSpatialFormationCohesion = (
+  squads: Map<string, SquadRuntime>,
+  units: SimUnit[],
+  terrain: RuntimeTerrain,
+): void => {
+  for (const squad of squads.values()) {
+    const modernDispersedPosture =
+      squad.definition.category === "modern" &&
+      squad.memberIndexes.some(
+        (index) =>
+          isCombatEffective(units[index]!) &&
+          (units[index]!.currentAction === "repositioning" ||
+            units[index]!.desiredCover !== undefined ||
+            units[index]!.coverQuality > 0.15),
+      );
+    const phaseTolerance =
+      squad.phase === "bounding"
+        ? 4
+        : squad.phase === "encircling" || squad.phase === "engaging"
+          ? 5
+          : squad.phase === "charging"
+            ? 3
+            : squad.phase === "flanking" || squad.phase === "withdrawing"
+              ? 2.4
+              : modernDispersedPosture
+                ? 6
+                : 1;
+    const tolerance =
+      Math.max(squad.formation.spacing * 1.8, squad.definition.size * 2.4) * phaseTolerance;
+    for (const index of squad.memberIndexes) {
+      const unit = units[index]!;
+      if (!isCombatEffective(unit) || squad.formationBroken) {
+        unit.isInFormation = false;
+        if (!isCombatEffective(unit)) {
+          unit.formationCohesion = 0;
+        }
+        continue;
+      }
+      const slotError = distance2(unit.position, formationPositionFor(unit, squad, terrain));
+      const spatialScore = clamp(
+        96 * squad.formation.cohesionModifier - (slotError / Math.max(0.1, tolerance)) * 42,
+        0,
+        100,
+      );
+      unit.formationCohesion = quantize(
+        clamp(unit.formationCohesion * 0.72 + spatialScore * 0.28, 0, 100),
+        0.01,
+      );
+      unit.isInFormation = slotError <= tolerance * 1.7 && unit.formationCohesion >= 42;
+    }
   }
 };
 
@@ -2295,6 +2951,14 @@ export const simulateBattle = (
     finalTick = tick;
     const stableUnits = [...units].sort((a, b) => a.index - b.index);
     updateArmyAttrition(stableUnits, metrics);
+    const tacticalSnapshots = updateSquadTactics(
+      squads,
+      stableUnits,
+      runtimeTerrain,
+      time,
+      tick,
+      events,
+    );
     const tickStartEffective = new Set(
       stableUnits.filter(isCombatEffective).map((unit) => unit.id),
     );
@@ -2303,6 +2967,8 @@ export const simulateBattle = (
       processUnit(
         unit,
         stableUnits,
+        squads,
+        tacticalSnapshots,
         runtimeTerrain,
         time,
         events,
@@ -2320,6 +2986,7 @@ export const simulateBattle = (
       events,
       metrics,
     );
+    updateSpatialFormationCohesion(squads, units, runtimeTerrain);
     updateFormationBreaks(squads, units, time, events, metrics);
     updateArmyCollapse(units, time, events, metrics);
     normalizeTerminalActions(units);

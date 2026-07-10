@@ -163,6 +163,11 @@ export type AiProfileDefinition = {
   aggression: number;
   flankPreference: number;
   moraleStyle: "normal" | "disciplined" | "animal" | "fearless";
+  tactics: {
+    maneuver: "direct" | "cohesive" | "bounding" | "flank" | "encircle" | "defend";
+    rangePolicy: "close" | "effective" | "standoff";
+    chargePolicy: "immediate" | "coordinated" | "last_resort";
+  };
   special: string[];
 };
 

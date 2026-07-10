@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
-const DEFAULT_RESULT_HASH = "664fef85";
+const DEFAULT_RESULT_HASH = "19b1e08d";
 const BENIGN_BROWSER_ERRORS = new Set([
   "ResizeObserver loop completed with undelivered notifications.",
 ]);

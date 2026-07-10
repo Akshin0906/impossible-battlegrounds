@@ -99,6 +99,25 @@ const roleLabels: Record<DeploymentRole, string> = {
   flank: "Flank",
 };
 
+const maneuverLabels: Record<ContentRegistry["aiProfiles"][number]["tactics"]["maneuver"], string> =
+  {
+    direct: "direct approach",
+    cohesive: "formation movement",
+    bounding: "alternating bounds",
+    flank: "flanking movement",
+    encircle: "encirclement",
+    defend: "defensive response",
+  };
+
+const rangePolicyLabels: Record<
+  ContentRegistry["aiProfiles"][number]["tactics"]["rangePolicy"],
+  string
+> = {
+  close: "close contact",
+  effective: "effective weapon range",
+  standoff: "standoff range",
+};
+
 const reportNumberFormatter = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 1,
 });
@@ -577,6 +596,7 @@ const ArmyPanel = ({
       <div className="squad-list">
         {army.squads.map((squad, index) => {
           const unit = registry.unitMap.get(squad.unitTypeId)!;
+          const aiProfile = registry.aiProfileMap.get(unit.aiProfile)!;
           const allowedLoadouts = unit.allowedLoadouts.map((id) => registry.loadoutMap.get(id)!);
           const currentLoadout = registry.loadoutMap.get(squad.loadoutId)!;
           const formationName = registry.formationMap.get(squad.formationId)!.displayName;
@@ -661,6 +681,14 @@ const ArmyPanel = ({
                     <em>Fear</em>
                     {unit.fear}
                   </span>
+                </div>
+                <div className="doctrine-summary">
+                  <span>Doctrine</span>
+                  <strong>{aiProfile.displayName}</strong>
+                  <small>
+                    {maneuverLabels[aiProfile.tactics.maneuver]} · aims for{" "}
+                    {rangePolicyLabels[aiProfile.tactics.rangePolicy]}
+                  </small>
                 </div>
                 <div className="squad-grid">
                   <SelectMenu

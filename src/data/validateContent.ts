@@ -103,5 +103,33 @@ export const validateContentRegistry = (registry: ContentRegistry): string[] => 
     }
   }
 
+  const maneuvers = new Set(["direct", "cohesive", "bounding", "flank", "encircle", "defend"]);
+  const rangePolicies = new Set(["close", "effective", "standoff"]);
+  const chargePolicies = new Set(["immediate", "coordinated", "last_resort"]);
+  for (const profile of registry.aiProfiles) {
+    if (!profile.tactics || !maneuvers.has(profile.tactics.maneuver)) {
+      diagnostics.push(`${profile.id} has invalid tactical maneuver`);
+    }
+    if (!profile.tactics || !rangePolicies.has(profile.tactics.rangePolicy)) {
+      diagnostics.push(`${profile.id} has invalid tactical range policy`);
+    }
+    if (!profile.tactics || !chargePolicies.has(profile.tactics.chargePolicy)) {
+      diagnostics.push(`${profile.id} has invalid tactical charge policy`);
+    }
+    if (
+      !Number.isFinite(profile.coverSeeking) ||
+      !Number.isFinite(profile.aggression) ||
+      !Number.isFinite(profile.flankPreference) ||
+      profile.coverSeeking < 0 ||
+      profile.coverSeeking > 1 ||
+      profile.aggression < 0 ||
+      profile.aggression > 1 ||
+      profile.flankPreference < 0 ||
+      profile.flankPreference > 1
+    ) {
+      diagnostics.push(`${profile.id} has tactical weights outside 0..1`);
+    }
+  }
+
   return diagnostics;
 };

@@ -12,7 +12,7 @@ import type {
 import type { ContentRegistry } from "../domain/content";
 import { hashObject } from "./resultHash";
 
-export const SIMULATION_VERSION = "ib-sim-v1.1.0";
+export const SIMULATION_VERSION = "ib-sim-v1.2.0";
 
 const MAX_SQUAD_SIZE_BY_ROLE: Record<string, number> = {
   roman_legionary: 10,

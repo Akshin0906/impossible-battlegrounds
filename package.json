@@ -22,7 +22,8 @@
     "test:e2e:webkit": "playwright test --project=webkit",
     "validate:pages": "npm run format:check && npm run lint && npm run typecheck && npm run test && npm run test:e2e:chromium && npm run build:pages",
     "validate": "npm run format:check && npm run lint && npm run typecheck && npm run test && npm run test:e2e && npm run build:pages",
-    "perf:sample": "tsx scripts/performanceSample.ts"
+    "perf:sample": "tsx scripts/performanceSample.ts",
+    "tactics:audit": "tsx scripts/tacticsAudit.ts --verify"
   },
   "dependencies": {
     "@radix-ui/react-dropdown-menu": "^2.1.18",

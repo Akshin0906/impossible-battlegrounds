@@ -907,6 +907,38 @@ label span {
   margin-top: 0.62rem;
 }
 
+.doctrine-summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.18rem 0.65rem;
+  align-items: baseline;
+  padding: 0.62rem 0.7rem;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel-raised) 72%, transparent);
+}
+
+.doctrine-summary span {
+  color: var(--muted);
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.doctrine-summary strong {
+  min-width: 0;
+  color: var(--ink);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.doctrine-summary small {
+  grid-column: 2;
+  color: var(--muted);
+  font-size: 0.76rem;
+  line-height: 1.35;
+}
+
 .action-wide,
 .start-button {
   width: 100%;
