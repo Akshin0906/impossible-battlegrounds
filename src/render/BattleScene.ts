@@ -1,9 +1,11 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type {
   ArmyId,
   BattleEvent,
   BattleResult,
+  LoadoutDefinition,
   TerrainDefinition,
   TerrainObstacle,
   UnitDefinition,
@@ -24,6 +26,15 @@ import {
   type TerrainVisualGeometry,
 } from "./terrainVisuals";
 import { allUnitStatesAt } from "./timelinePlayer";
+import {
+  clampBattleCameraTarget,
+  getBattleCameraOrbitLimits,
+  resolveBattleCameraPreset,
+  type BattleCameraSubject,
+  type CameraPresetId,
+  type CameraTargetBounds,
+  type ResolvedBattleCameraPreset,
+} from "./battleCamera";
 
 type SceneOptions = {
   onSelectUnit: (unitId: string) => void;
@@ -50,6 +61,31 @@ type UnitMaterials = {
   leather: THREE.MeshStandardMaterial;
   metal: THREE.MeshStandardMaterial;
   energy: THREE.MeshStandardMaterial;
+};
+
+type TeamTagMaterials = {
+  banner: THREE.MeshStandardMaterial;
+  trim: THREE.MeshStandardMaterial;
+};
+
+type UnitMarkerGeometries = {
+  ring: THREE.TorusGeometry;
+  forward: THREE.ShapeGeometry;
+  selectionRing: THREE.TorusGeometry;
+  selectionBeacon: THREE.ConeGeometry;
+  selectionBracket: THREE.BoxGeometry;
+};
+
+type CameraTransition = {
+  preset: CameraPresetId;
+  startedAt: number;
+  duration: number;
+  fromPosition: THREE.Vector3;
+  fromTarget: THREE.Vector3;
+  fromFieldOfView: number;
+  toPosition: THREE.Vector3;
+  toTarget: THREE.Vector3;
+  toFieldOfView: number;
 };
 
 type TerrainTextureSpec = {
@@ -86,6 +122,27 @@ export type BattleSceneDiagnostics = {
   terrain: {
     plannedInstances: number;
     realizedBatches: number;
+  };
+  camera: {
+    view: CameraPresetId;
+    position: { x: number; y: number; z: number };
+    target: { x: number; y: number; z: number };
+    distance: number;
+    elevationDegrees: number;
+    fieldOfView: number;
+    minDistance: number;
+    maxDistance: number;
+    focusedUnitId: string | null;
+    selectedUnitPosition: { x: number; y: number; z: number } | null;
+    transitioning: boolean;
+  };
+  units: {
+    total: number;
+    modelVariants: number;
+    minimumSourceParts: number;
+    maximumSourceParts: number;
+    maximumRenderMeshes: number;
+    selectedSourceParts: number | null;
   };
 };
 
@@ -145,6 +202,7 @@ const EXPLOSION_VISUAL_SECONDS = 0.58;
 const MELEE_VISUAL_SECONDS = 0.22;
 const HIT_FLASH_SECONDS = 0.24;
 const FALL_ANIMATION_SECONDS = 0.55;
+const CAMERA_TRANSITION_MS = 520;
 const MAX_SCORCH_DECALS = 80;
 const MAX_BLOOD_DECALS = 180;
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
@@ -519,6 +577,10 @@ export class BattleScene {
   private readonly pointer = new THREE.Vector2();
   private readonly unitGroups = new Map<string, THREE.Group>();
   private readonly unitMarkers = new Map<string, THREE.Group>();
+  private readonly unitModelTemplates = new Map<string, THREE.Group>();
+  private readonly unitMaterialSets = new Map<string, UnitMaterials>();
+  private readonly teamTagMaterialSets = new Map<ArmyId, TeamTagMaterials>();
+  private readonly unitMarkerGeometrySets = new Map<string, UnitMarkerGeometries>();
   private readonly effectGroup = new THREE.Group();
   private readonly debugGroup = new THREE.Group();
   private readonly terrainVisualGeometries = new Map<TerrainVisualGeometry, THREE.BufferGeometry>();
@@ -564,6 +626,12 @@ export class BattleScene {
   private readonly unitDownTime = new Map<string, number>();
   private readonly unitHitTimes = new Map<string, number[]>();
   private selectedUnitId: string | null = null;
+  private activeCameraPreset: CameraPresetId = "overview";
+  private cameraTransition: CameraTransition | null = null;
+  private cameraTargetBounds: CameraTargetBounds;
+  private cameraInitialized = false;
+  private readonly cameraFollowTarget = new THREE.Vector3();
+  private readonly cameraFollowDelta = new THREE.Vector3();
   private terrainVisualInstanceCount = 0;
   private readonly effectStart = new THREE.Vector3();
   private readonly effectEnd = new THREE.Vector3();
@@ -585,6 +653,11 @@ export class BattleScene {
   ) {
     this.developerMode = options.developerMode;
     this.debugGroup.visible = this.developerMode;
+    this.cameraTargetBounds = resolveBattleCameraPreset({
+      preset: "overview",
+      terrainSize: result.runtimeTerrain.definition.size,
+      aspect: 1,
+    }).targetBounds;
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
@@ -602,14 +675,11 @@ export class BattleScene {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
     this.controls.screenSpacePanning = false;
-    this.controls.minDistance = 36;
-    this.controls.maxDistance = Math.max(
-      240,
-      Math.max(result.runtimeTerrain.definition.size.x, result.runtimeTerrain.definition.size.z) *
-        1.25,
-    );
-    this.controls.minPolarAngle = Math.PI * 0.16;
-    this.controls.maxPolarAngle = Math.PI * 0.48;
+    const initialOrbit = getBattleCameraOrbitLimits(result.runtimeTerrain.definition.size, 1);
+    this.controls.minDistance = initialOrbit.minDistance;
+    this.controls.maxDistance = initialOrbit.maxDistance;
+    this.controls.minPolarAngle = initialOrbit.minPolarAngle;
+    this.controls.maxPolarAngle = initialOrbit.maxPolarAngle;
     this.controls.target.set(0, 4, 0);
     this.controls.addEventListener("change", this.handleControlsChange);
     this.scene.add(this.effectGroup);
@@ -625,7 +695,7 @@ export class BattleScene {
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas.parentElement ?? canvas);
     this.resize();
-    this.resetCamera();
+    this.applyCameraPreset("overview", true);
   }
 
   setDeveloperMode(enabled: boolean): void {
@@ -643,7 +713,14 @@ export class BattleScene {
     }
     this.selectedUnitId = unitId;
     this.syncUnits(this.currentTime);
+    if (this.activeCameraPreset !== "overview" && unitId) {
+      this.applyCameraPreset(this.activeCameraPreset, false);
+    }
     this.requestRender();
+  }
+
+  setCameraPreset(preset: CameraPresetId): void {
+    this.applyCameraPreset(preset, false);
   }
 
   private buildEventIndexes(): void {
@@ -766,6 +843,28 @@ export class BattleScene {
         realizedBatches += 1;
       }
     });
+    const selectedGroup = this.selectedUnitId
+      ? this.unitGroups.get(this.selectedUnitId)
+      : undefined;
+    const modelVariants = new Set<string>();
+    let minimumSourceParts = Number.POSITIVE_INFINITY;
+    let maximumSourceParts = 0;
+    let maximumRenderMeshes = 0;
+    for (const group of this.unitGroups.values()) {
+      const modelVariant = group.userData.modelVariant as string | undefined;
+      if (modelVariant) {
+        modelVariants.add(modelVariant);
+      }
+      const sourceParts = (group.userData.sourcePartCount as number | undefined) ?? 0;
+      const renderMeshes = (group.userData.renderMeshCount as number | undefined) ?? 0;
+      minimumSourceParts = Math.min(minimumSourceParts, sourceParts);
+      maximumSourceParts = Math.max(maximumSourceParts, sourceParts);
+      maximumRenderMeshes = Math.max(maximumRenderMeshes, renderMeshes);
+    }
+    const horizontalCameraDistance = Math.hypot(
+      this.camera.position.x - this.controls.target.x,
+      this.camera.position.z - this.controls.target.z,
+    );
     return {
       terrainId: this.result.runtimeTerrain.definition.id,
       visualVersion: TERRAIN_VISUAL_VERSION,
@@ -792,19 +891,190 @@ export class BattleScene {
         plannedInstances: this.terrainVisualInstanceCount,
         realizedBatches,
       },
+      camera: {
+        view: this.activeCameraPreset,
+        position: {
+          x: this.camera.position.x,
+          y: this.camera.position.y,
+          z: this.camera.position.z,
+        },
+        target: {
+          x: this.controls.target.x,
+          y: this.controls.target.y,
+          z: this.controls.target.z,
+        },
+        distance: this.camera.position.distanceTo(this.controls.target),
+        elevationDegrees: THREE.MathUtils.radToDeg(
+          Math.atan2(this.camera.position.y - this.controls.target.y, horizontalCameraDistance),
+        ),
+        fieldOfView: this.camera.fov,
+        minDistance: this.controls.minDistance,
+        maxDistance: this.controls.maxDistance,
+        focusedUnitId: this.activeCameraPreset === "selected" ? this.selectedUnitId : null,
+        selectedUnitPosition: selectedGroup
+          ? {
+              x: selectedGroup.position.x,
+              y: selectedGroup.position.y,
+              z: selectedGroup.position.z,
+            }
+          : null,
+        transitioning: this.cameraTransition !== null,
+      },
+      units: {
+        total: this.unitGroups.size,
+        modelVariants: modelVariants.size,
+        minimumSourceParts: Number.isFinite(minimumSourceParts) ? minimumSourceParts : 0,
+        maximumSourceParts,
+        maximumRenderMeshes,
+        selectedSourceParts:
+          (selectedGroup?.userData.sourcePartCount as number | undefined) ?? null,
+      },
     };
   }
 
   resetCamera(): void {
-    const terrain = this.result.runtimeTerrain.definition;
-    const baseDistance = Math.max(118, terrain.size.z * 0.42, terrain.size.x * 0.3);
-    const narrowViewportBoost =
-      this.camera.aspect < 1 ? Math.min(2.25, 1.26 / Math.max(this.camera.aspect, 0.55)) : 1;
-    const distance = baseDistance * narrowViewportBoost;
-    this.camera.position.set(-distance * 0.36, distance * 0.72, distance * 0.96);
-    this.controls.target.set(0, 4, 0);
-    this.controls.update();
+    this.applyCameraPreset("overview", false);
+  }
+
+  private cameraSubjectFor(group: THREE.Group): BattleCameraSubject {
+    const unitSize = (group.userData.unitSize as number | undefined) ?? 1;
+    const visualScale = (group.userData.visualScale as number | undefined) ?? 1;
+    return {
+      position: { x: group.position.x, y: group.position.y, z: group.position.z },
+      heading: group.rotation.y,
+      height: unitSize * visualScale * 2.15,
+      radius: unitSize * visualScale * 0.82,
+    };
+  }
+
+  private resolveCameraPreset(preset: CameraPresetId): ResolvedBattleCameraPreset {
+    const unitGroups = [...this.unitGroups.values()];
+    const selectedGroup = this.selectedUnitId
+      ? this.unitGroups.get(this.selectedUnitId)
+      : undefined;
+    let framedGroups = unitGroups;
+    if ((preset === "tactical" || preset === "cinematic") && selectedGroup) {
+      const anchorX = selectedGroup.position.x;
+      const anchorZ = selectedGroup.position.z;
+      const localUnitLimit = preset === "tactical" ? 28 : 14;
+      framedGroups = [...unitGroups]
+        .sort((left, right) => {
+          const leftDistance = Math.hypot(left.position.x - anchorX, left.position.z - anchorZ);
+          const rightDistance = Math.hypot(right.position.x - anchorX, right.position.z - anchorZ);
+          return leftDistance - rightDistance;
+        })
+        .slice(0, localUnitLimit);
+    }
+    const subjects = framedGroups.map((group) => this.cameraSubjectFor(group));
+    return resolveBattleCameraPreset({
+      preset,
+      terrainSize: this.result.runtimeTerrain.definition.size,
+      aspect: this.camera.aspect,
+      subjects,
+      selectedUnit: selectedGroup ? this.cameraSubjectFor(selectedGroup) : undefined,
+    });
+  }
+
+  private applyCameraPreset(preset: CameraPresetId, immediate: boolean): void {
+    const effectivePreset = preset === "selected" && !this.selectedUnitId ? "tactical" : preset;
+    const resolved = this.resolveCameraPreset(effectivePreset);
+    this.activeCameraPreset = effectivePreset;
+    this.cameraTargetBounds = resolved.targetBounds;
+    this.controls.minDistance = resolved.orbit.minDistance;
+    this.controls.maxDistance = resolved.orbit.maxDistance;
+    this.controls.minPolarAngle = resolved.orbit.minPolarAngle;
+    this.controls.maxPolarAngle = resolved.orbit.maxPolarAngle;
+    this.controls.enablePan = effectivePreset !== "selected";
+
+    const reduceMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const toPosition = new THREE.Vector3(
+      resolved.position.x,
+      resolved.position.y,
+      resolved.position.z,
+    );
+    const toTarget = new THREE.Vector3(resolved.target.x, resolved.target.y, resolved.target.z);
+    if (immediate || reduceMotion || !this.cameraInitialized) {
+      this.cameraTransition = null;
+      this.camera.position.copy(toPosition);
+      this.controls.target.copy(toTarget);
+      this.camera.fov = resolved.fieldOfView;
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+      this.cameraInitialized = true;
+      this.requestRender();
+      return;
+    }
+
+    this.cameraTransition = {
+      preset: effectivePreset,
+      startedAt: performance.now(),
+      duration: CAMERA_TRANSITION_MS,
+      fromPosition: this.camera.position.clone(),
+      fromTarget: this.controls.target.clone(),
+      fromFieldOfView: this.camera.fov,
+      toPosition,
+      toTarget,
+      toFieldOfView: resolved.fieldOfView,
+    };
     this.requestRender();
+  }
+
+  private updateCameraTransition(now: number): boolean {
+    const transition = this.cameraTransition;
+    if (!transition) {
+      return false;
+    }
+    const progress = THREE.MathUtils.clamp(
+      (now - transition.startedAt) / transition.duration,
+      0,
+      1,
+    );
+    const eased = progress * progress * (3 - 2 * progress);
+    this.camera.position.lerpVectors(transition.fromPosition, transition.toPosition, eased);
+    this.controls.target.lerpVectors(transition.fromTarget, transition.toTarget, eased);
+    this.camera.fov = THREE.MathUtils.lerp(
+      transition.fromFieldOfView,
+      transition.toFieldOfView,
+      eased,
+    );
+    this.camera.updateProjectionMatrix();
+    if (progress >= 1) {
+      this.cameraTransition = null;
+      return false;
+    }
+    return true;
+  }
+
+  private followSelectedUnit(): void {
+    if (this.activeCameraPreset !== "selected" || !this.selectedUnitId) {
+      return;
+    }
+    const group = this.unitGroups.get(this.selectedUnitId);
+    if (!group) {
+      return;
+    }
+    const subject = this.cameraSubjectFor(group);
+    const target = clampBattleCameraTarget(
+      {
+        x: subject.position.x,
+        y: subject.position.y + Math.max(1.35, (subject.height ?? 2) * 0.68),
+        z: subject.position.z,
+      },
+      this.cameraTargetBounds,
+    );
+    this.cameraFollowTarget.set(target.x, target.y, target.z);
+    const transition = this.cameraTransition;
+    if (transition?.preset === "selected") {
+      this.cameraFollowDelta.subVectors(this.cameraFollowTarget, transition.toTarget);
+      transition.toTarget.copy(this.cameraFollowTarget);
+      transition.toPosition.add(this.cameraFollowDelta);
+    } else {
+      this.cameraFollowDelta.subVectors(this.cameraFollowTarget, this.controls.target);
+      this.controls.target.copy(this.cameraFollowTarget);
+      this.camera.position.add(this.cameraFollowDelta);
+    }
   }
 
   dispose(): void {
@@ -825,6 +1095,10 @@ export class BattleScene {
     this.scene.clear();
     this.unitGroups.clear();
     this.unitMarkers.clear();
+    this.unitModelTemplates.clear();
+    this.unitMaterialSets.clear();
+    this.teamTagMaterialSets.clear();
+    this.unitMarkerGeometrySets.clear();
     this.effectGroup.clear();
     this.debugGroup.clear();
     this.shotEffectPool.length = 0;
@@ -1786,7 +2060,8 @@ export class BattleScene {
   private createUnits(): void {
     this.result.timeline.unitMeta.forEach((meta, index) => {
       const definition = this.registry.unitMap.get(meta.unitTypeId)!;
-      const group = this.createUnitGroup(definition, meta.armyId);
+      const loadout = this.registry.loadoutMap.get(meta.loadoutId)!;
+      const group = this.createUnitGroup(definition, meta.armyId, loadout);
       const sidewaysBuilt =
         definition.visual.archetype === "quadruped" || definition.visual.archetype === "elephant";
       group.userData.unitId = meta.id;
@@ -1806,7 +2081,7 @@ export class BattleScene {
       this.unitGroups.set(meta.id, group);
       this.scene.add(group);
 
-      const marker = this.createUnitMarker(definition.size, meta.armyId);
+      const marker = this.createUnitMarker(definition, meta.armyId);
       marker.userData.unitId = meta.id;
       this.unitMarkers.set(meta.id, marker);
       this.scene.add(marker);
@@ -1814,7 +2089,17 @@ export class BattleScene {
     this.syncUnits(0);
   }
 
-  private createUnitGroup(definition: UnitDefinition, armyId: ArmyId): THREE.Group {
+  private createUnitGroup(
+    definition: UnitDefinition,
+    armyId: ArmyId,
+    loadout: LoadoutDefinition,
+  ): THREE.Group {
+    const templateKey = `${armyId}:${definition.id}:${loadout.id}`;
+    const cachedTemplate = this.unitModelTemplates.get(templateKey);
+    if (cachedTemplate) {
+      return cachedTemplate.clone(true);
+    }
+
     const materials = this.createUnitMaterials(definition);
     const group = new THREE.Group();
 
@@ -1843,14 +2128,22 @@ export class BattleScene {
       group.userData.visualScale = 1.32;
     }
 
-    this.addTeamTag(group, definition.size, armyId);
-    return group;
+    this.addLoadoutDetails(group, definition, loadout, materials);
+    this.addTeamTag(group, definition, armyId);
+    group.userData.modelVariant = `${definition.id}:${loadout.id}`;
+    this.compactUnitTemplate(group);
+    this.unitModelTemplates.set(templateKey, group);
+    return group.clone(true);
   }
 
   private createUnitMaterials(definition: UnitDefinition): UnitMaterials {
+    const cached = this.unitMaterialSets.get(definition.id);
+    if (cached) {
+      return cached;
+    }
     const fiction = definition.category === "fiction";
     const modern = definition.category === "modern";
-    return {
+    const materials = {
       primary: material(definition.visual.primaryColor, {
         roughness: fiction ? 0.44 : 0.66,
         metalness: modern || fiction ? 0.16 : 0.02,
@@ -1874,9 +2167,15 @@ export class BattleScene {
         emissiveIntensity: fiction ? 0.7 : 0.2,
       }),
     };
+    this.unitMaterialSets.set(definition.id, materials);
+    return materials;
   }
 
-  private addTeamTag(group: THREE.Group, scale: number, armyId: ArmyId): void {
+  private createTeamTagMaterials(armyId: ArmyId): TeamTagMaterials {
+    const cached = this.teamTagMaterialSets.get(armyId);
+    if (cached) {
+      return cached;
+    }
     const team = teamVisuals[armyId];
     const bannerMaterial = material(team.banner, {
       roughness: 0.36,
@@ -1890,11 +2189,21 @@ export class BattleScene {
       emissive: team.glow,
       emissiveIntensity: 0.08,
     });
+    const materials = { banner: bannerMaterial, trim: trimMaterial };
+    this.teamTagMaterialSets.set(armyId, materials);
+    return materials;
+  }
+
+  private addTeamTag(group: THREE.Group, definition: UnitDefinition, armyId: ArmyId): void {
+    const scale = definition.size;
+    const { banner: bannerMaterial, trim: trimMaterial } = this.createTeamTagMaterials(armyId);
+    const isAnimal = definition.category === "animal";
+    const tagHeight = definition.visual.archetype === "elephant" ? 1.34 : isAnimal ? 1.08 : 1.48;
     const pole = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.018, scale * 0.018, scale * 0.82, 8),
       trimMaterial,
     );
-    pole.position.set(scale * -0.36, scale * 1.45, scale * -0.28);
+    pole.position.set(scale * -0.36, scale * tagHeight, scale * -0.28);
 
     const bannerShape = new THREE.Shape();
     bannerShape.moveTo(0, scale * 0.16);
@@ -1904,21 +2213,72 @@ export class BattleScene {
     bannerShape.lineTo(0, scale * -0.16);
     bannerShape.lineTo(0, scale * 0.16);
     const banner = polishedMesh(new THREE.ShapeGeometry(bannerShape), bannerMaterial);
-    banner.position.set(scale * -0.34, scale * 1.66, scale * -0.28);
+    banner.position.set(scale * -0.34, scale * (tagHeight + 0.21), scale * -0.28);
+    group.add(pole, banner);
+
+    if (isAnimal) {
+      const leftFlank = polishedMesh(
+        new THREE.BoxGeometry(scale * 0.5, scale * 0.1, scale * 0.045),
+        bannerMaterial,
+      );
+      const rightFlank = leftFlank.clone();
+      const flankY = definition.visual.archetype === "elephant" ? 0.92 : 0.7;
+      const flankZ = definition.visual.archetype === "elephant" ? 0.36 : 0.24;
+      leftFlank.position.set(0, scale * flankY, scale * flankZ);
+      rightFlank.position.set(0, scale * flankY, scale * -flankZ);
+      group.add(leftFlank, rightFlank);
+      return;
+    }
 
     const chestStripe = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.5, scale * 0.045, scale * 0.05),
+      new THREE.BoxGeometry(scale * 0.54, scale * 0.06, scale * 0.055),
       bannerMaterial,
     );
-    chestStripe.position.set(0, scale * 1.3, scale * 0.23);
-    group.add(pole, banner, chestStripe);
+    chestStripe.position.set(0, scale * 1.3, scale * 0.235);
+    const leftShoulderTag = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.16, scale * 0.08, scale * 0.22),
+      bannerMaterial,
+    );
+    const rightShoulderTag = leftShoulderTag.clone();
+    leftShoulderTag.position.set(scale * -0.36, scale * 1.38, scale * 0.08);
+    rightShoulderTag.position.set(scale * 0.36, scale * 1.38, scale * 0.08);
+    const backTag = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.38, scale * 0.08, scale * 0.04),
+      trimMaterial,
+    );
+    backTag.position.set(0, scale * 1.26, scale * -0.24);
+    group.add(chestStripe, leftShoulderTag, rightShoulderTag, backTag);
   }
 
-  private createUnitMarker(scale: number, armyId: ArmyId): THREE.Group {
+  private getUnitMarkerGeometries(scale: number): UnitMarkerGeometries {
+    const key = scale.toFixed(4);
+    const cached = this.unitMarkerGeometrySets.get(key);
+    if (cached) {
+      return cached;
+    }
+    const forwardShape = new THREE.Shape();
+    forwardShape.moveTo(0, scale * 0.88);
+    forwardShape.lineTo(scale * 0.16, scale * 0.52);
+    forwardShape.lineTo(scale * -0.16, scale * 0.52);
+    forwardShape.lineTo(0, scale * 0.88);
+    const geometries = {
+      ring: new THREE.TorusGeometry(scale * 0.68, scale * 0.022, 6, 42),
+      forward: new THREE.ShapeGeometry(forwardShape),
+      selectionRing: new THREE.TorusGeometry(scale * 0.86, scale * 0.045, 8, 48),
+      selectionBeacon: new THREE.ConeGeometry(scale * 0.14, scale * 0.32, 4),
+      selectionBracket: new THREE.BoxGeometry(scale * 0.16, scale * 0.06, scale * 0.035),
+    };
+    this.unitMarkerGeometrySets.set(key, geometries);
+    return geometries;
+  }
+
+  private createUnitMarker(definition: UnitDefinition, armyId: ArmyId): THREE.Group {
+    const scale = definition.size;
     const team = teamVisuals[armyId];
+    const geometries = this.getUnitMarkerGeometries(scale);
     const marker = new THREE.Group();
     const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(scale * 0.68, scale * 0.022, 6, 42),
+      geometries.ring,
       new THREE.MeshBasicMaterial({
         color: team.ring,
         transparent: true,
@@ -1928,13 +2288,8 @@ export class BattleScene {
     );
     ring.rotation.x = Math.PI / 2;
 
-    const forwardShape = new THREE.Shape();
-    forwardShape.moveTo(0, scale * 0.88);
-    forwardShape.lineTo(scale * 0.16, scale * 0.52);
-    forwardShape.lineTo(scale * -0.16, scale * 0.52);
-    forwardShape.lineTo(0, scale * 0.88);
     const forward = new THREE.Mesh(
-      new THREE.ShapeGeometry(forwardShape),
+      geometries.forward,
       new THREE.MeshBasicMaterial({
         color: team.trim,
         transparent: true,
@@ -1945,9 +2300,47 @@ export class BattleScene {
     );
     forward.rotation.x = Math.PI / 2;
     forward.position.y = 0.018;
-    marker.add(ring, forward);
+    const selectionMaterial = new THREE.MeshBasicMaterial({
+      color: team.trim,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide,
+    });
+    const selectionGroup = new THREE.Group();
+    const selectionRing = new THREE.Mesh(geometries.selectionRing, selectionMaterial);
+    selectionRing.rotation.x = Math.PI / 2;
+    selectionRing.renderOrder = 20;
+    const selectionBeacon = new THREE.Mesh(geometries.selectionBeacon, selectionMaterial);
+    selectionBeacon.rotation.z = Math.PI;
+    const beaconHeight =
+      definition.visual.archetype === "elephant"
+        ? 1.48
+        : definition.category === "animal"
+          ? 1.58
+          : 2.55;
+    selectionBeacon.position.y = scale * beaconHeight;
+    selectionBeacon.renderOrder = 20;
+    for (let index = 0; index < 4; index += 1) {
+      const angle = index * (Math.PI / 2);
+      const bracket = new THREE.Mesh(geometries.selectionBracket, selectionMaterial);
+      bracket.position.set(
+        Math.cos(angle) * scale * 0.86,
+        scale * 0.08,
+        Math.sin(angle) * scale * 0.86,
+      );
+      bracket.rotation.y = -angle;
+      bracket.renderOrder = 20;
+      selectionGroup.add(bracket);
+    }
+    selectionGroup.add(selectionRing, selectionBeacon);
+    selectionGroup.visible = false;
+    marker.add(ring, forward, selectionGroup);
     marker.userData.ringMaterial = ring.material;
     marker.userData.baseRingColor = new THREE.Color(team.ring);
+    marker.userData.selectionGroup = selectionGroup;
+    marker.userData.selectionMaterial = selectionMaterial;
     return marker;
   }
 
@@ -1974,29 +2367,322 @@ export class BattleScene {
       options.helmetMaterial ?? materials.secondary,
     );
     helmet.position.y = scale * 1.78;
-    const leftArm = polishedMesh(
-      new THREE.CapsuleGeometry(scale * 0.045, scale * 0.44, 5, 8),
-      materials.secondary,
+    const neck = polishedMesh(
+      new THREE.CylinderGeometry(scale * 0.08, scale * 0.1, scale * 0.16, 8),
+      materials.light,
     );
-    const rightArm = polishedMesh(
-      new THREE.CapsuleGeometry(scale * 0.045, scale * 0.44, 5, 8),
-      materials.secondary,
-    );
-    leftArm.rotation.z = -0.36;
-    rightArm.rotation.z = 0.36;
-    leftArm.position.set(scale * -0.35, scale * 1.13, 0);
-    rightArm.position.set(scale * 0.35, scale * 1.13, 0);
-    const leftLeg = polishedMesh(
-      new THREE.CapsuleGeometry(scale * 0.06, scale * 0.54, 5, 8),
+    neck.position.y = scale * 1.48;
+    const faceBand = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.23, scale * 0.035, scale * 0.035),
       materials.dark,
     );
-    const rightLeg = polishedMesh(
-      new THREE.CapsuleGeometry(scale * 0.06, scale * 0.54, 5, 8),
-      materials.dark,
+    faceBand.position.set(0, scale * 1.7, scale * 0.2);
+    const belt = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.48, scale * 0.09, scale * 0.24),
+      materials.leather,
     );
-    leftLeg.position.set(scale * -0.14, scale * 0.38, 0);
-    rightLeg.position.set(scale * 0.14, scale * 0.38, 0);
-    group.add(body, chest, head, helmet, leftArm, rightArm, leftLeg, rightLeg);
+    belt.position.set(0, scale * 0.82, 0);
+    const buckle = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.09, scale * 0.08, scale * 0.04),
+      materials.accent,
+    );
+    buckle.position.set(0, scale * 0.82, scale * 0.14);
+    group.add(body, chest, neck, head, helmet, faceBand, belt, buckle);
+
+    for (const side of [-1, 1]) {
+      const upperArm = polishedMesh(
+        new THREE.CapsuleGeometry(scale * 0.055, scale * 0.24, 5, 8),
+        materials.primary,
+      );
+      upperArm.rotation.z = side * 0.34;
+      upperArm.position.set(scale * side * 0.34, scale * 1.24, scale * 0.02);
+      const forearm = polishedMesh(
+        new THREE.CapsuleGeometry(scale * 0.05, scale * 0.22, 5, 8),
+        materials.secondary,
+      );
+      forearm.rotation.z = side * 0.18;
+      forearm.position.set(scale * side * 0.42, scale * 0.96, scale * 0.16);
+      const hand = polishedMesh(new THREE.SphereGeometry(scale * 0.075, 8, 6), materials.light);
+      hand.position.set(scale * side * 0.45, scale * 0.78, scale * 0.24);
+
+      const thigh = polishedMesh(
+        new THREE.CapsuleGeometry(scale * 0.075, scale * 0.28, 5, 8),
+        materials.primary,
+      );
+      thigh.position.set(scale * side * 0.14, scale * 0.58, 0);
+      const shin = polishedMesh(
+        new THREE.CapsuleGeometry(scale * 0.065, scale * 0.24, 5, 8),
+        materials.dark,
+      );
+      shin.position.set(scale * side * 0.14, scale * 0.27, scale * 0.015);
+      const boot = polishedMesh(
+        new THREE.BoxGeometry(scale * 0.16, scale * 0.11, scale * 0.27),
+        materials.dark,
+      );
+      boot.position.set(scale * side * 0.14, scale * 0.08, scale * 0.06);
+      group.add(upperArm, forearm, hand, thigh, shin, boot);
+    }
+
+    if (options.armored) {
+      const gorget = polishedMesh(
+        new THREE.TorusGeometry(scale * 0.15, scale * 0.035, 6, 14, Math.PI),
+        materials.metal,
+      );
+      gorget.rotation.x = Math.PI / 2;
+      gorget.position.set(0, scale * 1.44, scale * 0.02);
+      group.add(gorget);
+    }
+  }
+
+  private addLoadoutDetails(
+    group: THREE.Group,
+    definition: UnitDefinition,
+    loadout: LoadoutDefinition,
+    materials: UnitMaterials,
+  ): void {
+    const scale = definition.size;
+    const weapons = new Set(loadout.weapons);
+
+    if (definition.id === "medieval_knight" && weapons.has("lance")) {
+      const lanceShaft = polishedMesh(
+        new THREE.CylinderGeometry(scale * 0.022, scale * 0.027, scale * 1.85, 8),
+        materials.leather,
+      );
+      lanceShaft.rotation.z = Math.PI / 2.7;
+      lanceShaft.position.set(scale * 0.34, scale * 1.45, scale * -0.2);
+      const lanceHead = polishedMesh(
+        new THREE.ConeGeometry(scale * 0.055, scale * 0.28, 8),
+        materials.metal,
+      );
+      lanceHead.rotation.z = -Math.PI / 2.7;
+      lanceHead.position.set(scale * 1.02, scale * 1.98, scale * -0.2);
+      group.add(lanceShaft, lanceHead);
+    }
+
+    if (definition.id === "samurai") {
+      if (weapons.has("yumi_bow")) {
+        const bow = polishedMesh(
+          new THREE.TorusGeometry(scale * 0.34, scale * 0.025, 6, 20, Math.PI * 1.55),
+          materials.leather,
+        );
+        bow.rotation.z = -0.78;
+        bow.position.set(scale * 0.48, scale * 1.14, scale * 0.32);
+        const bowString = polishedMesh(
+          new THREE.CylinderGeometry(scale * 0.008, scale * 0.008, scale * 0.62, 5),
+          materials.light,
+        );
+        bowString.rotation.z = -0.78;
+        bowString.position.set(scale * 0.48, scale * 1.14, scale * 0.34);
+        const quiver = polishedMesh(
+          new THREE.CylinderGeometry(scale * 0.08, scale * 0.065, scale * 0.56, 10),
+          materials.leather,
+        );
+        quiver.rotation.z = -0.18;
+        quiver.position.set(scale * -0.25, scale * 1.18, scale * -0.27);
+        group.add(bow, bowString, quiver);
+      }
+      if (weapons.has("yari")) {
+        const spearShaft = polishedMesh(
+          new THREE.CylinderGeometry(scale * 0.018, scale * 0.018, scale * 1.75, 8),
+          materials.leather,
+        );
+        spearShaft.rotation.z = Math.PI / 2.55;
+        spearShaft.position.set(scale * 0.22, scale * 1.34, scale * 0.28);
+        const spearHead = polishedMesh(
+          new THREE.ConeGeometry(scale * 0.05, scale * 0.3, 8),
+          materials.metal,
+        );
+        spearHead.rotation.z = -Math.PI / 2.55;
+        spearHead.position.set(scale * 0.92, scale * 1.84, scale * 0.28);
+        group.add(spearShaft, spearHead);
+      }
+    }
+
+    if (definition.category === "modern") {
+      if (weapons.has("grenade_m67")) {
+        const grenade = polishedMesh(
+          new THREE.SphereGeometry(scale * 0.075, 8, 6),
+          materials.primary,
+        );
+        grenade.position.set(scale * -0.27, scale * 0.9, scale * 0.25);
+        const grenadePin = polishedMesh(
+          new THREE.TorusGeometry(scale * 0.035, scale * 0.008, 5, 10),
+          materials.metal,
+        );
+        grenadePin.position.set(scale * -0.27, scale * 0.99, scale * 0.25);
+        group.add(grenade, grenadePin);
+      }
+      if (loadout.toggles.extraAmmo === true) {
+        for (const side of [-1, 1]) {
+          const magazinePouch = polishedMesh(
+            new THREE.BoxGeometry(scale * 0.14, scale * 0.2, scale * 0.1),
+            materials.leather,
+          );
+          magazinePouch.position.set(scale * side * 0.28, scale * 0.9, scale * 0.27);
+          group.add(magazinePouch);
+        }
+      }
+      if (loadout.toggles.heavyArmor === true || loadout.toggles.armor === "heavy") {
+        const chestPlate = polishedMesh(
+          new THREE.BoxGeometry(scale * 0.58, scale * 0.5, scale * 0.12),
+          materials.metal,
+        );
+        chestPlate.position.set(0, scale * 1.16, scale * 0.19);
+        const collar = polishedMesh(
+          new THREE.BoxGeometry(scale * 0.48, scale * 0.1, scale * 0.26),
+          materials.secondary,
+        );
+        collar.position.set(0, scale * 1.43, 0);
+        group.add(chestPlate, collar);
+      }
+    }
+
+    if (definition.visual.archetype === "warlord") {
+      if (loadout.toggles.strongerFearAura === true) {
+        const fearHalo = polishedMesh(
+          new THREE.TorusGeometry(scale * 0.88, scale * 0.035, 8, 42),
+          materials.energy,
+        );
+        fearHalo.rotation.x = Math.PI / 2;
+        fearHalo.position.y = scale * 0.14;
+        group.add(fearHalo);
+      }
+      if (loadout.toggles.higherDeflection === true) {
+        const deflectionHalo = polishedMesh(
+          new THREE.TorusGeometry(scale * 0.66, scale * 0.025, 8, 36),
+          materials.energy,
+        );
+        deflectionHalo.position.set(0, scale * 1.12, scale * 0.05);
+        group.add(deflectionHalo);
+      }
+    }
+
+    if (definition.visual.archetype === "powered_armor") {
+      if (loadout.toggles.moreMissiles === true) {
+        for (const side of [-1, 1]) {
+          const pod = polishedMesh(
+            new THREE.BoxGeometry(scale * 0.26, scale * 0.24, scale * 0.24),
+            materials.dark,
+          );
+          pod.position.set(scale * side * 0.38, scale * 1.58, scale * 0.02);
+          group.add(pod);
+          for (let missile = 0; missile < 3; missile += 1) {
+            const warhead = polishedMesh(
+              new THREE.SphereGeometry(scale * 0.035, 7, 5),
+              materials.accent,
+            );
+            warhead.position.set(
+              scale * (side * 0.38 + (missile - 1) * 0.07),
+              scale * 1.58,
+              scale * 0.15,
+            );
+            group.add(warhead);
+          }
+        }
+      }
+      if (loadout.toggles.moreArmor === true) {
+        const reinforcedChest = polishedMesh(
+          new THREE.BoxGeometry(scale * 0.5, scale * 0.5, scale * 0.14),
+          materials.metal,
+        );
+        reinforcedChest.position.set(0, scale * 1.13, scale * 0.25);
+        const abdomenGuard = polishedMesh(
+          new THREE.BoxGeometry(scale * 0.42, scale * 0.22, scale * 0.12),
+          materials.accent,
+        );
+        abdomenGuard.position.set(0, scale * 0.72, scale * 0.18);
+        group.add(reinforcedChest, abdomenGuard);
+      }
+      if (loadout.toggles.moreMobility === true) {
+        for (const side of [-1, 1]) {
+          const thruster = polishedMesh(
+            new THREE.ConeGeometry(scale * 0.07, scale * 0.24, 10),
+            materials.energy,
+          );
+          thruster.rotation.x = Math.PI;
+          thruster.position.set(scale * side * 0.19, scale * 0.2, scale * -0.16);
+          group.add(thruster);
+        }
+      }
+    }
+
+    if (definition.visual.archetype === "android") {
+      if (loadout.toggles.heavyWeapon === true) {
+        const heavyReceiver = polishedMesh(
+          new THREE.BoxGeometry(scale * 0.72, scale * 0.14, scale * 0.14),
+          materials.metal,
+        );
+        heavyReceiver.position.set(scale * 0.45, scale * 1.04, scale * 0.34);
+        const heavyBarrel = polishedMesh(
+          new THREE.CylinderGeometry(scale * 0.035, scale * 0.035, scale * 0.62, 10),
+          materials.dark,
+        );
+        heavyBarrel.rotation.z = Math.PI / 2;
+        heavyBarrel.position.set(scale * 1.05, scale * 1.04, scale * 0.34);
+        group.add(heavyReceiver, heavyBarrel);
+      }
+      if (loadout.toggles.fasterMobility === true) {
+        for (const side of [-1, 1]) {
+          const calfLight = polishedMesh(
+            new THREE.BoxGeometry(scale * 0.06, scale * 0.24, scale * 0.04),
+            materials.energy,
+          );
+          calfLight.position.set(scale * side * 0.14, scale * 0.34, scale * 0.13);
+          group.add(calfLight);
+        }
+      }
+    }
+  }
+
+  private compactUnitTemplate(group: THREE.Group): void {
+    group.updateMatrixWorld(true);
+    const meshes: THREE.Mesh[] = [];
+    group.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        meshes.push(child as THREE.Mesh);
+      }
+    });
+    if (meshes.some((mesh) => Array.isArray(mesh.material))) {
+      return;
+    }
+
+    const buckets = new Map<THREE.Material, THREE.BufferGeometry[]>();
+    for (const mesh of meshes) {
+      const source = mesh.geometry;
+      const baked = source.index ? source.toNonIndexed() : source.clone();
+      baked.applyMatrix4(mesh.matrixWorld);
+      const bucket = buckets.get(mesh.material as THREE.Material) ?? [];
+      bucket.push(baked);
+      buckets.set(mesh.material as THREE.Material, bucket);
+    }
+
+    const mergedMeshes: THREE.Mesh[] = [];
+    for (const [meshMaterial, geometries] of buckets) {
+      const merged =
+        geometries.length === 1 ? geometries[0]!.clone() : mergeGeometries(geometries, false);
+      if (!merged) {
+        for (const bucket of buckets.values()) {
+          bucket.forEach((geometry) => geometry.dispose());
+        }
+        mergedMeshes.forEach((mesh) => mesh.geometry.dispose());
+        return;
+      }
+      merged.computeBoundingBox();
+      merged.computeBoundingSphere();
+      mergedMeshes.push(polishedMesh(merged, meshMaterial));
+    }
+
+    const sourceGeometries = new Set(meshes.map((mesh) => mesh.geometry));
+    for (const geometry of sourceGeometries) {
+      geometry.dispose();
+    }
+    for (const geometries of buckets.values()) {
+      geometries.forEach((geometry) => geometry.dispose());
+    }
+    group.clear();
+    group.add(...mergedMeshes);
+    group.userData.sourcePartCount = meshes.length;
+    group.userData.renderMeshCount = mergedMeshes.length;
   }
 
   private createRomanLegionary(
@@ -2034,6 +2720,15 @@ export class BattleScene {
     );
     boss.rotation.x = Math.PI / 2;
     boss.position.set(shieldX, shieldY, shieldZ + scale * 0.065);
+    const shieldWingLeft = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.2, scale * 0.045, scale * 0.085),
+      materials.accent,
+    );
+    const shieldWingRight = shieldWingLeft.clone();
+    shieldWingLeft.rotation.z = -0.52;
+    shieldWingRight.rotation.z = 0.52;
+    shieldWingLeft.position.set(shieldX - scale * 0.08, shieldY, shieldZ + scale * 0.06);
+    shieldWingRight.position.set(shieldX + scale * 0.08, shieldY, shieldZ + scale * 0.06);
     const crest = polishedMesh(
       new THREE.BoxGeometry(scale * 0.12, scale * 0.18, scale * 0.58),
       materials.primary,
@@ -2051,7 +2746,28 @@ export class BattleScene {
     );
     pilum.rotation.z = Math.PI / 2.2;
     pilum.position.set(scale * 0.12, scale * 1.36, scale * -0.3);
-    group.add(scutum, topTrim, bottomTrim, leftTrim, rightTrim, boss, crest, gladius, pilum);
+    const leftCheekGuard = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.07, scale * 0.2, scale * 0.06),
+      materials.metal,
+    );
+    const rightCheekGuard = leftCheekGuard.clone();
+    leftCheekGuard.position.set(scale * -0.18, scale * 1.65, scale * 0.08);
+    rightCheekGuard.position.set(scale * 0.18, scale * 1.65, scale * 0.08);
+    group.add(
+      scutum,
+      topTrim,
+      bottomTrim,
+      leftTrim,
+      rightTrim,
+      boss,
+      shieldWingLeft,
+      shieldWingRight,
+      crest,
+      leftCheekGuard,
+      rightCheekGuard,
+      gladius,
+      pilum,
+    );
     group.userData.visualScale = 1.3;
     return group;
   }
@@ -2085,6 +2801,16 @@ export class BattleScene {
     rightShoulder.position.set(scale * 0.34, scale * 1.36, scale * 0.04);
     const kiteShield = this.createKiteShield(scale, materials.accent);
     kiteShield.position.set(scale * -0.44, scale * 1.06, scale * 0.31);
+    const shieldCrossVertical = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.055, scale * 0.54, scale * 0.04),
+      materials.light,
+    );
+    shieldCrossVertical.position.set(scale * -0.44, scale * 1.08, scale * 0.33);
+    const shieldCrossHorizontal = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.34, scale * 0.055, scale * 0.04),
+      materials.light,
+    );
+    shieldCrossHorizontal.position.set(scale * -0.44, scale * 1.18, scale * 0.33);
     const swordBlade = polishedMesh(
       new THREE.BoxGeometry(scale * 0.045, scale * 0.82, scale * 0.035),
       materials.metal,
@@ -2097,13 +2823,17 @@ export class BattleScene {
     );
     swordGuard.rotation.z = -0.5;
     swordGuard.position.set(scale * 0.35, scale * 0.84, scale * 0.34);
-    const lance = polishedMesh(
-      new THREE.CylinderGeometry(scale * 0.018, scale * 0.022, scale * 1.65, 8),
-      materials.leather,
+    group.add(
+      helm,
+      visor,
+      leftShoulder,
+      rightShoulder,
+      kiteShield,
+      shieldCrossVertical,
+      shieldCrossHorizontal,
+      swordBlade,
+      swordGuard,
     );
-    lance.rotation.z = Math.PI / 2.8;
-    lance.position.set(scale * 0.35, scale * 1.46, scale * -0.2);
-    group.add(helm, visor, leftShoulder, rightShoulder, kiteShield, swordBlade, swordGuard, lance);
     group.userData.visualScale = 1.25;
     return group;
   }
@@ -2165,6 +2895,14 @@ export class BattleScene {
       materials.accent,
     );
     sash.position.set(0, scale * 0.94, scale * 0.04);
+    for (const side of [-1, 0, 1]) {
+      const skirtPlate = polishedMesh(
+        new THREE.BoxGeometry(scale * 0.17, scale * 0.34, scale * 0.08),
+        side === 0 ? materials.primary : materials.secondary,
+      );
+      skirtPlate.position.set(scale * side * 0.17, scale * 0.72, scale * 0.05);
+      group.add(skirtPlate);
+    }
     group.add(kabutoCrest, leftHorn, rightHorn, shoulderLeft, shoulderRight, blade, handle, sash);
     group.userData.visualScale = 1.28;
     return group;
@@ -2202,6 +2940,23 @@ export class BattleScene {
     );
     barrel.rotation.z = Math.PI / 2;
     barrel.position.set(scale * 0.9, scale * 1.08, scale * 0.42);
+    const rifleStock = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.3, scale * 0.12, scale * 0.09),
+      materials.leather,
+    );
+    rifleStock.position.set(scale * -0.19, scale * 1.08, scale * 0.42);
+    rifleStock.rotation.z = -0.12;
+    const rifleMagazine = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.12, scale * 0.22, scale * 0.08),
+      materials.dark,
+    );
+    rifleMagazine.rotation.z = -0.16;
+    rifleMagazine.position.set(scale * 0.39, scale * 0.94, scale * 0.42);
+    const rifleOptic = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.2, scale * 0.08, scale * 0.08),
+      materials.accent,
+    );
+    rifleOptic.position.set(scale * 0.45, scale * 1.17, scale * 0.42);
     const backpack = polishedMesh(
       new THREE.BoxGeometry(scale * 0.36, scale * 0.44, scale * 0.18),
       materials.dark,
@@ -2214,7 +2969,18 @@ export class BattleScene {
     const pouchRight = pouchLeft.clone();
     pouchLeft.position.set(scale * -0.17, scale * 0.98, scale * 0.24);
     pouchRight.position.set(scale * 0.17, scale * 0.98, scale * 0.24);
-    group.add(vest, helmetBand, rifle, barrel, backpack, pouchLeft, pouchRight);
+    group.add(
+      vest,
+      helmetBand,
+      rifle,
+      barrel,
+      rifleStock,
+      rifleMagazine,
+      rifleOptic,
+      backpack,
+      pouchLeft,
+      pouchRight,
+    );
 
     if (definition.id === "special_operations_soldier") {
       const visor = polishedMesh(
@@ -2282,6 +3048,17 @@ export class BattleScene {
     const rightEar = leftEar.clone();
     leftEar.position.set(scale * 0.72, scale * 0.98, scale * 0.08);
     rightEar.position.set(scale * 0.72, scale * 0.98, scale * -0.08);
+    const leftEye = polishedMesh(new THREE.SphereGeometry(scale * 0.035, 7, 5), materials.accent);
+    const rightEye = leftEye.clone();
+    leftEye.position.set(scale * 0.91, scale * 0.83, scale * 0.13);
+    rightEye.position.set(scale * 0.91, scale * 0.83, scale * -0.13);
+    const nose = polishedMesh(new THREE.SphereGeometry(scale * 0.07, 8, 6), materials.dark);
+    nose.position.set(scale * 1.08, scale * 0.76, 0);
+    const jaw = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.22, scale * 0.07, scale * 0.14),
+      materials.light,
+    );
+    jaw.position.set(scale * 0.94, scale * 0.67, 0);
     for (const x of [-0.42, 0.32]) {
       for (const z of [-0.12, 0.12]) {
         const leg = polishedMesh(
@@ -2298,7 +3075,7 @@ export class BattleScene {
     );
     tail.rotation.z = Math.PI / 2.7;
     tail.position.set(scale * -0.72, scale * 0.72, 0);
-    group.add(body, chest, head, snout, leftEar, rightEar, tail);
+    group.add(body, chest, head, snout, leftEar, rightEar, leftEye, rightEye, nose, jaw, tail);
     group.userData.visualScale = 1.35;
     return group;
   }
@@ -2334,6 +3111,12 @@ export class BattleScene {
     const rightEar = leftEar.clone();
     leftEar.position.set(scale * 0.68, scale * 0.99, scale * 0.16);
     rightEar.position.set(scale * 0.68, scale * 0.99, scale * -0.16);
+    const leftEye = polishedMesh(new THREE.SphereGeometry(scale * 0.035, 7, 5), materials.accent);
+    const rightEye = leftEye.clone();
+    leftEye.position.set(scale * 0.91, scale * 0.82, scale * 0.16);
+    rightEye.position.set(scale * 0.91, scale * 0.82, scale * -0.16);
+    const nose = polishedMesh(new THREE.SphereGeometry(scale * 0.09, 9, 7), materials.dark);
+    nose.position.set(scale * 1.12, scale * 0.74, 0);
     for (const x of [-0.42, 0.32]) {
       for (const z of [-0.16, 0.16]) {
         const paw = polishedMesh(
@@ -2344,7 +3127,7 @@ export class BattleScene {
         group.add(paw);
       }
     }
-    group.add(body, shoulderHump, head, muzzle, leftEar, rightEar);
+    group.add(body, shoulderHump, head, muzzle, leftEar, rightEar, leftEye, rightEye, nose);
     group.userData.visualScale = 1.12;
     return group;
   }
@@ -2389,6 +3172,10 @@ export class BattleScene {
     rightTusk.rotation.z = -Math.PI / 2.4;
     leftTusk.position.set(scale * 1.16, scale * 0.8, scale * 0.14);
     rightTusk.position.set(scale * 1.16, scale * 0.8, scale * -0.14);
+    const leftEye = polishedMesh(new THREE.SphereGeometry(scale * 0.025, 8, 6), materials.dark);
+    const rightEye = leftEye.clone();
+    leftEye.position.set(scale * 1.02, scale * 0.98, scale * 0.28);
+    rightEye.position.set(scale * 1.02, scale * 0.98, scale * -0.28);
     const leftEar = polishedMesh(new THREE.CircleGeometry(scale * 0.24, 18), materials.primary);
     const rightEar = leftEar.clone();
     leftEar.rotation.y = Math.PI / 2;
@@ -2401,7 +3188,7 @@ export class BattleScene {
     );
     tail.rotation.z = Math.PI / 2.5;
     tail.position.set(scale * -0.82, scale * 0.7, 0);
-    group.add(body, head, trunk, leftTusk, rightTusk, leftEar, rightEar, tail);
+    group.add(body, head, trunk, leftTusk, rightTusk, leftEye, rightEye, leftEar, rightEar, tail);
     group.userData.visualScale = 1.08;
     return group;
   }
@@ -2427,19 +3214,58 @@ export class BattleScene {
       materials.dark,
     );
     hood.position.y = scale * 1.84;
+    const mask = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.25, scale * 0.22, scale * 0.06),
+      materials.metal,
+    );
+    mask.position.set(0, scale * 1.68, scale * 0.22);
+    const eyeSlit = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.2, scale * 0.035, scale * 0.025),
+      materials.energy,
+    );
+    eyeSlit.position.set(0, scale * 1.72, scale * 0.26);
+    const chestRune = polishedMesh(
+      new THREE.TorusGeometry(scale * 0.13, scale * 0.035, 7, 20),
+      materials.energy,
+    );
+    chestRune.position.set(0, scale * 1.22, scale * 0.24);
+    const leftPauldron = polishedMesh(
+      new THREE.SphereGeometry(scale * 0.22, 10, 7, 0, Math.PI * 2, 0, Math.PI / 2),
+      materials.metal,
+    );
+    const rightPauldron = leftPauldron.clone();
+    leftPauldron.position.set(scale * -0.4, scale * 1.4, 0);
+    rightPauldron.position.set(scale * 0.4, scale * 1.4, 0);
     const blade = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.025, scale * 0.035, scale * 1.25, 10),
       materials.energy,
     );
     blade.rotation.z = Math.PI / 2;
     blade.position.set(scale * 0.7, scale * 1.2, scale * 0.36);
+    const bladeHilt = polishedMesh(
+      new THREE.CylinderGeometry(scale * 0.055, scale * 0.055, scale * 0.34, 10),
+      materials.dark,
+    );
+    bladeHilt.rotation.z = Math.PI / 2;
+    bladeHilt.position.set(scale * 0.04, scale * 1.2, scale * 0.36);
     const aura = polishedMesh(
       new THREE.TorusGeometry(scale * 0.62, scale * 0.018, 8, 36),
       materials.energy,
     );
     aura.rotation.x = Math.PI / 2;
     aura.position.y = scale * 0.05;
-    group.add(cloak, hood, blade, aura);
+    group.add(
+      cloak,
+      hood,
+      mask,
+      eyeSlit,
+      chestRune,
+      leftPauldron,
+      rightPauldron,
+      blade,
+      bladeHilt,
+      aura,
+    );
     group.userData.visualScale = 1.28;
     return group;
   }
@@ -2465,6 +3291,11 @@ export class BattleScene {
       materials.energy,
     );
     faceplate.position.set(0, scale * 1.7, scale * 0.18);
+    const chestReactor = polishedMesh(
+      new THREE.TorusGeometry(scale * 0.13, scale * 0.04, 8, 24),
+      materials.energy,
+    );
+    chestReactor.position.set(0, scale * 1.17, scale * 0.23);
     for (const x of [-0.42, 0.42]) {
       const shoulder = polishedMesh(
         new THREE.BoxGeometry(scale * 0.28, scale * 0.2, scale * 0.42),
@@ -2481,7 +3312,12 @@ export class BattleScene {
         materials.energy,
       );
       repulsor.position.set(scale * x, scale * 0.68, scale * 0.11);
-      group.add(shoulder, arm, repulsor);
+      const gauntlet = polishedMesh(
+        new THREE.BoxGeometry(scale * 0.2, scale * 0.22, scale * 0.24),
+        materials.metal,
+      );
+      gauntlet.position.set(scale * x, scale * 0.7, 0);
+      group.add(shoulder, arm, gauntlet, repulsor);
     }
     for (const x of [-0.17, 0.17]) {
       const leg = polishedMesh(
@@ -2489,7 +3325,17 @@ export class BattleScene {
         materials.primary,
       );
       leg.position.set(scale * x, scale * 0.34, 0);
-      group.add(leg);
+      const knee = polishedMesh(
+        new THREE.BoxGeometry(scale * 0.18, scale * 0.15, scale * 0.12),
+        materials.accent,
+      );
+      knee.position.set(scale * x, scale * 0.48, scale * 0.14);
+      const boot = polishedMesh(
+        new THREE.BoxGeometry(scale * 0.22, scale * 0.16, scale * 0.34),
+        materials.dark,
+      );
+      boot.position.set(scale * x, scale * 0.08, scale * 0.06);
+      group.add(leg, knee, boot);
     }
     const jetpack = polishedMesh(
       new THREE.BoxGeometry(scale * 0.38, scale * 0.62, scale * 0.16),
@@ -2508,7 +3354,29 @@ export class BattleScene {
       materials.dark,
     );
     missilePod.position.set(0, scale * 1.55, scale * -0.18);
-    group.add(torso, helmet, faceplate, jetpack, leftWing, rightWing, missilePod);
+    const forearmBlaster = polishedMesh(
+      new THREE.BoxGeometry(scale * 0.38, scale * 0.16, scale * 0.18),
+      materials.dark,
+    );
+    forearmBlaster.position.set(scale * 0.48, scale * 0.88, scale * 0.1);
+    const blasterMuzzle = polishedMesh(
+      new THREE.CylinderGeometry(scale * 0.06, scale * 0.06, scale * 0.1, 10),
+      materials.energy,
+    );
+    blasterMuzzle.rotation.z = Math.PI / 2;
+    blasterMuzzle.position.set(scale * 0.69, scale * 0.88, scale * 0.1);
+    group.add(
+      torso,
+      helmet,
+      faceplate,
+      chestReactor,
+      jetpack,
+      leftWing,
+      rightWing,
+      missilePod,
+      forearmBlaster,
+      blasterMuzzle,
+    );
     group.userData.visualScale = 1.18;
     return group;
   }
@@ -2534,6 +3402,8 @@ export class BattleScene {
       materials.energy,
     );
     visor.position.set(0, scale * 1.62, scale * 0.15);
+    const chestCore = polishedMesh(new THREE.SphereGeometry(scale * 0.11, 10, 8), materials.energy);
+    chestCore.position.set(0, scale * 1.16, scale * 0.16);
     for (const x of [-0.32, 0.32]) {
       const upperArm = polishedMesh(
         new THREE.CylinderGeometry(scale * 0.045, scale * 0.045, scale * 0.42, 8),
@@ -2546,7 +3416,17 @@ export class BattleScene {
         materials.secondary,
       );
       leg.position.set(scale * (x * 0.42), scale * 0.36, 0);
-      group.add(upperArm, leg);
+      const shoulderJoint = polishedMesh(
+        new THREE.SphereGeometry(scale * 0.08, 8, 6),
+        materials.energy,
+      );
+      shoulderJoint.position.set(scale * x, scale * 1.36, 0);
+      const foot = polishedMesh(
+        new THREE.BoxGeometry(scale * 0.16, scale * 0.1, scale * 0.28),
+        materials.dark,
+      );
+      foot.position.set(scale * (x * 0.42), scale * 0.06, scale * 0.06);
+      group.add(upperArm, shoulderJoint, leg, foot);
     }
     const antenna = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.01, scale * 0.012, scale * 0.34, 6),
@@ -2558,7 +3438,13 @@ export class BattleScene {
       materials.dark,
     );
     rifle.position.set(scale * 0.36, scale * 1.05, scale * 0.34);
-    group.add(torso, head, visor, antenna, rifle);
+    const rifleBarrel = polishedMesh(
+      new THREE.CylinderGeometry(scale * 0.022, scale * 0.022, scale * 0.46, 8),
+      materials.dark,
+    );
+    rifleBarrel.rotation.z = Math.PI / 2;
+    rifleBarrel.position.set(scale * 0.95, scale * 1.05, scale * 0.34);
+    group.add(torso, head, visor, chestCore, antenna, rifle, rifleBarrel);
     group.userData.visualScale = 1.3;
     return group;
   }
@@ -2665,6 +3551,17 @@ export class BattleScene {
         marker.scale.setScalar(markerScale);
         const ringMaterial = marker.userData.ringMaterial as THREE.MeshBasicMaterial | undefined;
         const baseRingColor = marker.userData.baseRingColor as THREE.Color | undefined;
+        const selectionGroup = marker.userData.selectionGroup as THREE.Group | undefined;
+        const selectionMaterial = marker.userData.selectionMaterial as
+          | THREE.MeshBasicMaterial
+          | undefined;
+        if (selectionGroup) {
+          selectionGroup.visible = isSelected && !isDead;
+          selectionGroup.rotation.y = time * 0.8;
+        }
+        if (selectionMaterial) {
+          selectionMaterial.opacity = 0.82 + (Math.sin(time * 6.3) + 1) * 0.08;
+        }
         if (ringMaterial && baseRingColor) {
           if (isDowned) {
             ringMaterial.color.copy(MARKER_COLOR_DOWNED);
@@ -2682,6 +3579,7 @@ export class BattleScene {
         }
       }
     }
+    this.followSelectedUnit();
   }
 
   private syncEffects(time: number): void {
@@ -3087,6 +3985,13 @@ export class BattleScene {
   };
 
   private readonly handleControlsChange = (): void => {
+    const clamped = clampBattleCameraTarget(this.controls.target, this.cameraTargetBounds);
+    this.cameraFollowTarget.set(clamped.x, clamped.y, clamped.z);
+    this.cameraFollowDelta.subVectors(this.cameraFollowTarget, this.controls.target);
+    if (this.cameraFollowDelta.lengthSq() > 0.000001) {
+      this.controls.target.copy(this.cameraFollowTarget);
+      this.camera.position.add(this.cameraFollowDelta);
+    }
     this.requestRender();
   };
 
@@ -3106,9 +4011,15 @@ export class BattleScene {
     const parent = this.canvas.parentElement;
     const width = Math.max(320, parent?.clientWidth ?? this.canvas.clientWidth);
     const height = Math.max(280, parent?.clientHeight ?? this.canvas.clientHeight);
+    const nextAspect = width / height;
+    const aspectChanged = Math.abs(this.camera.aspect - nextAspect) > 0.025;
     this.renderer.setSize(width, height, false);
-    this.camera.aspect = width / height;
+    this.camera.aspect = nextAspect;
     this.camera.updateProjectionMatrix();
+    if (this.cameraInitialized && aspectChanged) {
+      this.applyCameraPreset(this.activeCameraPreset, true);
+      return;
+    }
     this.requestRender();
   }
 
@@ -3124,9 +4035,10 @@ export class BattleScene {
     if (this.disposed || this.contextLost) {
       return;
     }
+    const cameraTransitionActive = this.updateCameraTransition(performance.now());
     const controlsChanged = this.controls.update();
     this.renderScene();
-    if (controlsChanged) {
+    if (controlsChanged || cameraTransitionActive) {
       this.requestRender();
     }
   };

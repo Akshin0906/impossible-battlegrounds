@@ -7,15 +7,18 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Clapperboard,
   Copy,
   Crosshair,
   Gauge,
+  LocateFixed,
   MapIcon,
   Pause,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Scan,
   Shield,
   Shuffle,
   SkipForward,
@@ -48,6 +51,7 @@ import {
 import { loadContentRegistry, type ContentRegistry } from "../domain/content";
 import { DAMAGE_CAUSE_LABEL, formatTime, summarizeOutcome } from "../domain/report";
 import { BattleScene } from "../render/BattleScene";
+import type { CameraPresetId } from "../render/battleCamera";
 import { allUnitStatesAt, unitStateAt } from "../render/timelinePlayer";
 import {
   createDefaultSetup,
@@ -1009,6 +1013,7 @@ const BattleCanvas = ({
   registry,
   time,
   developerMode,
+  cameraPreset,
   selectedUnitId,
   onSelectUnit,
   sceneRef,
@@ -1017,6 +1022,7 @@ const BattleCanvas = ({
   registry: ContentRegistry;
   time: number;
   developerMode: boolean;
+  cameraPreset: CameraPresetId;
   selectedUnitId: string | undefined;
   onSelectUnit: (id: string) => void;
   sceneRef: RefObject<BattleScene | null>;
@@ -1053,6 +1059,9 @@ const BattleCanvas = ({
   useEffect(() => {
     sceneRef.current?.setSelectedUnit(selectedUnitId ?? null);
   }, [sceneRef, selectedUnitId]);
+  useEffect(() => {
+    sceneRef.current?.setCameraPreset(cameraPreset);
+  }, [cameraPreset, sceneRef]);
   return (
     <canvas
       aria-describedby="battle-controls-hint"
@@ -1085,9 +1094,15 @@ const PlaybackScreen = ({
   const [time, setTime] = useState(0);
   const [speed, setSpeed] = useState(1);
   const [playing, setPlaying] = useState(() => !prefersReducedMotion());
+  const [cameraPreset, setCameraPreset] = useState<CameraPresetId>("overview");
   const [selectedUnitId, setSelectedUnitId] = useState(result.timeline.unitIds[0]);
   const sceneRef = useRef<BattleScene | null>(null);
   const lastFrame = useRef<number | undefined>(undefined);
+
+  const selectCameraPreset = useCallback((preset: CameraPresetId) => {
+    setCameraPreset(preset);
+    sceneRef.current?.setCameraPreset(preset);
+  }, []);
 
   useEffect(() => {
     if (typeof window.matchMedia !== "function") {
@@ -1150,11 +1165,22 @@ const PlaybackScreen = ({
       const speedIndex = ["1", "2", "3", "4"].indexOf(event.key);
       if (speedIndex >= 0) {
         setSpeed(PLAYBACK_SPEEDS[speedIndex]!);
+        return;
+      }
+      const presetByKey: Partial<Record<string, CameraPresetId>> = {
+        o: "overview",
+        t: "tactical",
+        c: "cinematic",
+        f: "selected",
+      };
+      const preset = presetByKey[event.key.toLowerCase()];
+      if (preset) {
+        selectCameraPreset(preset);
       }
     };
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
-  }, [result.timeline.duration]);
+  }, [result.timeline.duration, selectCameraPreset]);
 
   const selected = selectedUnitId ? unitStateAt(result, selectedUnitId, time) : undefined;
   const selectedFinal = selectedUnitId
@@ -1282,12 +1308,63 @@ const PlaybackScreen = ({
           registry={registry}
           time={time}
           developerMode={developerMode}
+          cameraPreset={cameraPreset}
           selectedUnitId={selectedUnitId}
           onSelectUnit={setSelectedUnitId}
           sceneRef={sceneRef}
         />
         <div className="stage-hint" id="battle-controls-hint">
-          Space play/pause · ← → scrub · 1–4 speed
+          Space play/pause · ← → scrub · 1–4 speed · O/T/C views · F focus
+        </div>
+        <div
+          aria-label="Camera views"
+          className="camera-view-controls"
+          data-active-view={cameraPreset}
+          role="group"
+        >
+          <span className="camera-view-label">View</span>
+          <button
+            aria-keyshortcuts="O"
+            aria-pressed={cameraPreset === "overview"}
+            className={cameraPreset === "overview" ? "selected" : ""}
+            type="button"
+            onClick={() => selectCameraPreset("overview")}
+          >
+            <MapIcon size={16} />
+            <span>Overview</span>
+          </button>
+          <button
+            aria-keyshortcuts="T"
+            aria-pressed={cameraPreset === "tactical"}
+            className={cameraPreset === "tactical" ? "selected" : ""}
+            type="button"
+            onClick={() => selectCameraPreset("tactical")}
+          >
+            <Scan size={16} />
+            <span>Tactical</span>
+          </button>
+          <button
+            aria-keyshortcuts="C"
+            aria-pressed={cameraPreset === "cinematic"}
+            className={cameraPreset === "cinematic" ? "selected" : ""}
+            type="button"
+            onClick={() => selectCameraPreset("cinematic")}
+          >
+            <Clapperboard size={16} />
+            <span>Cinematic</span>
+          </button>
+          <button
+            aria-keyshortcuts="F"
+            aria-label="Focus selected unit"
+            aria-pressed={cameraPreset === "selected"}
+            className={cameraPreset === "selected" ? "selected" : ""}
+            disabled={!selectedUnitId}
+            type="button"
+            onClick={() => selectCameraPreset("selected")}
+          >
+            <LocateFixed size={16} />
+            <span>Focus</span>
+          </button>
         </div>
         <div
           aria-label="Battlefield unit population and army health"
@@ -1453,7 +1530,7 @@ const PlaybackScreen = ({
               aria-label="Reset camera"
               title="Reset camera"
               type="button"
-              onClick={() => sceneRef.current?.resetCamera()}
+              onClick={() => selectCameraPreset("overview")}
             >
               <RotateCcw size={18} />
             </button>
