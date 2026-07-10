@@ -3,7 +3,7 @@ import { createRng, type DeterministicRng } from "../simulation/rng";
 import { terrainHeightAt } from "../simulation/terrain";
 import { isUrbanRoadPoint, isUrbanSidewalkPoint } from "../simulation/urbanLayout";
 
-export const TERRAIN_VISUAL_VERSION = 1;
+export const TERRAIN_VISUAL_VERSION = 2;
 
 export type TerrainVisualGeometry =
   | "patch"
@@ -74,25 +74,25 @@ export type TerrainVisualStyle = Readonly<{
 export const terrainVisualStyles: Record<string, TerrainVisualStyle> = {
   open_field: {
     skyStops: [
-      [0, "#66b9e8"],
-      [0.46, "#b9def0"],
-      [0.76, "#f2d49a"],
-      [1, "#edf0d8"],
+      [0, "#75abc8"],
+      [0.46, "#bfd4dc"],
+      [0.76, "#e5d5b5"],
+      [1, "#e8e7d5"],
     ],
-    cloudColor: "#fffdf5",
-    fogColor: "#d6dfc8",
-    fogNearScale: 0.78,
-    fogFarScale: 2.25,
-    hemisphereSky: "#f8fafc",
-    hemisphereGround: "#53633d",
-    hemisphereIntensity: 1.36,
-    sunColor: "#fff1cf",
-    sunIntensity: 2.85,
-    rimColor: "#9ac8e8",
-    rimIntensity: 0.8,
-    fillColor: "#f4c982",
-    fillIntensity: 0.42,
-    exposure: 1.11,
+    cloudColor: "#f6f4ea",
+    fogColor: "#ccd2bd",
+    fogNearScale: 0.82,
+    fogFarScale: 2.35,
+    hemisphereSky: "#edf2f1",
+    hemisphereGround: "#4f563d",
+    hemisphereIntensity: 1.12,
+    sunColor: "#f7e8c9",
+    sunIntensity: 2.42,
+    rimColor: "#9ab7c5",
+    rimIntensity: 0.46,
+    fillColor: "#d5b889",
+    fillIntensity: 0.24,
+    exposure: 1.04,
   },
   forest: {
     skyStops: [
@@ -107,14 +107,14 @@ export const terrainVisualStyles: Record<string, TerrainVisualStyle> = {
     fogFarScale: 1.72,
     hemisphereSky: "#dfece4",
     hemisphereGround: "#243825",
-    hemisphereIntensity: 1.18,
+    hemisphereIntensity: 1.08,
     sunColor: "#ffe8b5",
-    sunIntensity: 2.95,
+    sunIntensity: 2.6,
     rimColor: "#87af9f",
-    rimIntensity: 0.66,
+    rimIntensity: 0.48,
     fillColor: "#c7a66d",
-    fillIntensity: 0.46,
-    exposure: 1.18,
+    fillIntensity: 0.32,
+    exposure: 1.1,
   },
   urban_blocks: {
     skyStops: [
@@ -131,9 +131,9 @@ export const terrainVisualStyles: Record<string, TerrainVisualStyle> = {
     hemisphereGround: "#42454a",
     hemisphereIntensity: 1.1,
     sunColor: "#fff3db",
-    sunIntensity: 2.55,
+    sunIntensity: 2.35,
     rimColor: "#9db4ca",
-    rimIntensity: 0.72,
+    rimIntensity: 0.5,
     fillColor: "#d8b88b",
     fillIntensity: 0.3,
     exposure: 1.08,
@@ -153,9 +153,9 @@ export const terrainVisualStyles: Record<string, TerrainVisualStyle> = {
     hemisphereGround: "#5d5548",
     hemisphereIntensity: 1.06,
     sunColor: "#ffe2af",
-    sunIntensity: 3.05,
+    sunIntensity: 2.7,
     rimColor: "#8fb4ca",
-    rimIntensity: 0.68,
+    rimIntensity: 0.5,
     fillColor: "#d69a62",
     fillIntensity: 0.38,
     exposure: 1.13,
@@ -176,7 +176,7 @@ const visualSeed = (input: TerrainVisualInput): string =>
 const layerRng = (input: TerrainVisualInput, layerId: string): DeterministicRng =>
   createRng(visualSeed(input), layerId);
 
-const choose = (rng: DeterministicRng, values: readonly string[]): string =>
+const choose = <Value>(rng: DeterministicRng, values: readonly Value[]): Value =>
   values[Math.floor(rng.nextFloat() * values.length)]!;
 
 const randomBetween = (rng: DeterministicRng, min: number, max: number): number =>
@@ -263,6 +263,26 @@ type ScatterOptions = Readonly<{
   create: (rng: DeterministicRng, x: number, z: number) => TerrainVisualPlacement;
 }>;
 
+type CompositionCenter = Readonly<Pick<Vec3, "x" | "z">>;
+
+type CompositionCenterOptions = Readonly<{
+  id: string;
+  count: number;
+  margin: number;
+  minimumSeparation: number;
+  obstaclePadding?: number;
+  protectedPadding?: number;
+  accept?: (x: number, z: number) => boolean;
+}>;
+
+type ClusterOptions = Omit<ScatterOptions, "margin"> &
+  Readonly<{
+    centers: readonly CompositionCenter[];
+    spreadX: number;
+    spreadZ: number;
+    margin: number;
+  }>;
+
 const scatterPlacements = (
   input: TerrainVisualInput,
   options: ScatterOptions,
@@ -282,6 +302,67 @@ const scatterPlacements = (
       input.terrain.size.z / 2 - options.margin,
     );
     if (
+      intersectsObstacle(input, x, z, options.obstaclePadding) ||
+      isNearProtectedPoint(input, x, z, options.protectedPadding) ||
+      (options.accept && !options.accept(x, z))
+    ) {
+      continue;
+    }
+    placements.push(options.create(rng, x, z));
+  }
+  return placements;
+};
+
+const buildCompositionCenters = (
+  input: TerrainVisualInput,
+  options: CompositionCenterOptions,
+): CompositionCenter[] => {
+  const rng = layerRng(input, options.id);
+  const centers: CompositionCenter[] = [];
+  const maxAttempts = options.count * 96;
+  for (let attempt = 0; attempt < maxAttempts && centers.length < options.count; attempt += 1) {
+    const x = randomBetween(
+      rng,
+      -input.terrain.size.x / 2 + options.margin,
+      input.terrain.size.x / 2 - options.margin,
+    );
+    const z = randomBetween(
+      rng,
+      -input.terrain.size.z / 2 + options.margin,
+      input.terrain.size.z / 2 - options.margin,
+    );
+    if (
+      intersectsObstacle(input, x, z, options.obstaclePadding ?? 2) ||
+      isNearProtectedPoint(input, x, z, options.protectedPadding ?? 8) ||
+      (options.accept && !options.accept(x, z)) ||
+      centers.some((center) => Math.hypot(x - center.x, z - center.z) < options.minimumSeparation)
+    ) {
+      continue;
+    }
+    centers.push({ x, z });
+  }
+  return centers;
+};
+
+const clusteredPlacements = (
+  input: TerrainVisualInput,
+  options: ClusterOptions,
+): TerrainVisualPlacement[] => {
+  if (options.centers.length === 0) {
+    return scatterPlacements(input, options);
+  }
+  const rng = layerRng(input, options.layerId);
+  const placements: TerrainVisualPlacement[] = [];
+  const maxAttempts = options.count * 64;
+  const halfWidth = input.terrain.size.x / 2 - options.margin;
+  const halfDepth = input.terrain.size.z / 2 - options.margin;
+  for (let attempt = 0; attempt < maxAttempts && placements.length < options.count; attempt += 1) {
+    const center = choose(rng, options.centers);
+    const x = center.x + (rng.nextFloat() + rng.nextFloat() - 1) * options.spreadX;
+    const z = center.z + (rng.nextFloat() + rng.nextFloat() - 1) * options.spreadZ;
+    if (
+      Math.abs(x) > halfWidth ||
+      Math.abs(z) > halfDepth ||
       intersectsObstacle(input, x, z, options.obstaclePadding) ||
       isNearProtectedPoint(input, x, z, options.protectedPadding) ||
       (options.accept && !options.accept(x, z))
@@ -328,8 +409,13 @@ const surfacePatchLayer = (
   depth: readonly [number, number],
   opacity: number,
   accept?: (x: number, z: number) => boolean,
+  composition?: Readonly<{
+    centers: readonly CompositionCenter[];
+    spreadX: number;
+    spreadZ: number;
+  }>,
 ): TerrainVisualLayer => {
-  const placements = scatterPlacements(input, {
+  const placementOptions: ScatterOptions = {
     layerId: id,
     count,
     margin: 12,
@@ -351,7 +437,10 @@ const surfacePatchLayer = (
         "surface",
         true,
       ),
-  });
+  };
+  const placements = composition
+    ? clusteredPlacements(input, { ...placementOptions, ...composition })
+    : scatterPlacements(input, placementOptions);
   return layer({
     id,
     geometry: "patch",
@@ -402,22 +491,31 @@ const obstacleBasePlacements = (
 };
 
 const buildOpenFieldLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
+  const meadowCenters = buildCompositionCenters(input, {
+    id: "open-meadow-composition",
+    count: 14,
+    margin: 28,
+    minimumSeparation: 28,
+    obstaclePadding: 4,
+    protectedPadding: 12,
+    accept: (_x, z) => Math.abs(z) > input.terrain.size.z * 0.18,
+  });
   const tracksRng = layerRng(input, "open-tracks");
   const trackPlacements: TerrainVisualPlacement[] = [];
-  const segments = 18;
-  for (const laneZ of [-14, 14]) {
+  const segments = 14;
+  for (const laneZ of [-67, -61]) {
     for (let index = 0; index < segments; index += 1) {
       const x =
         -input.terrain.size.x * 0.38 + (index / (segments - 1)) * input.terrain.size.x * 0.76;
-      const z = laneZ + randomBetween(tracksRng, -2.2, 2.2);
+      const z = laneZ + Math.sin(index * 0.62) * 3 + randomBetween(tracksRng, -0.8, 0.8);
       trackPlacements.push(
         placementAt(
           input,
           x,
           z,
-          { x: input.terrain.size.x * 0.05, y: randomBetween(tracksRng, 1.4, 2.4), z: 1 },
-          randomBetween(tracksRng, -0.06, 0.06),
-          choose(tracksRng, ["#897548", "#9b8350", "#74623c"]),
+          { x: input.terrain.size.x * 0.06, y: randomBetween(tracksRng, 0.7, 1.15), z: 1 },
+          randomBetween(tracksRng, -0.025, 0.025),
+          choose(tracksRng, ["#756b4a", "#817550", "#696143"]),
           "surface",
           true,
         ),
@@ -425,60 +523,69 @@ const buildOpenFieldLayers = (input: TerrainVisualInput): TerrainVisualLayer[] =
     }
   }
 
-  const grass = scatterPlacements(input, {
+  const grass = clusteredPlacements(input, {
     layerId: "open-grass",
-    count: 420,
+    count: 280,
     margin: 8,
     obstaclePadding: 1.2,
     protectedPadding: 3.2,
+    centers: meadowCenters,
+    spreadX: 28,
+    spreadZ: 18,
     create: (rng, x, z) => {
-      const height = randomBetween(rng, 0.32, 0.95);
-      const width = randomBetween(rng, 0.16, 0.38);
+      const height = randomBetween(rng, 0.28, 0.72);
+      const width = randomBetween(rng, 0.13, 0.3);
       return placementAt(
         input,
         x,
         z,
         { x: width, y: height, z: width },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#557c36", "#6c8b44", "#839552", "#a2974f"]),
+        choose(rng, ["#5f7342", "#70804c", "#7c8753", "#8c8450"]),
         "upright",
       );
     },
   });
-  const flowers = scatterPlacements(input, {
+  const flowers = clusteredPlacements(input, {
     layerId: "open-flowers",
-    count: 120,
+    count: 36,
     margin: 10,
     obstaclePadding: 1,
     protectedPadding: 4,
+    centers: meadowCenters,
+    spreadX: 20,
+    spreadZ: 13,
     create: (rng, x, z) => {
-      const size = randomBetween(rng, 0.08, 0.18);
+      const size = randomBetween(rng, 0.08, 0.16);
       return placementAt(
         input,
         x,
         z,
         { x: size, y: size * 1.35, z: size },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#e9d88a", "#d8b4fe", "#f5b6a8", "#f7efc4"]),
+        choose(rng, ["#d8ca8b", "#b7a9c5", "#cfaa94", "#dfd8b4"]),
         "upright",
       );
     },
   });
-  const dryWeeds = scatterPlacements(input, {
+  const dryWeeds = clusteredPlacements(input, {
     layerId: "open-dry-weeds",
-    count: 105,
+    count: 56,
     margin: 8,
     obstaclePadding: 1.1,
     protectedPadding: 3.5,
+    centers: meadowCenters,
+    spreadX: 24,
+    spreadZ: 15,
     create: (rng, x, z) => {
-      const height = randomBetween(rng, 0.45, 1.15);
+      const height = randomBetween(rng, 0.38, 0.9);
       return placementAt(
         input,
         x,
         z,
-        { x: randomBetween(rng, 0.12, 0.28), y: height, z: randomBetween(rng, 0.12, 0.28) },
+        { x: randomBetween(rng, 0.12, 0.24), y: height, z: randomBetween(rng, 0.12, 0.24) },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#a98b50", "#b39a5a", "#8f8245"]),
+        choose(rng, ["#948053", "#9d8b5c", "#7f784d"]),
         "upright",
       );
     },
@@ -488,17 +595,19 @@ const buildOpenFieldLayers = (input: TerrainVisualInput): TerrainVisualLayer[] =
     surfacePatchLayer(
       input,
       "open-soil-patches",
-      42,
-      ["#826f44", "#9b8450", "#60783b", "#6f6b36"],
-      [5, 16],
-      [5, 14],
-      0.07,
+      20,
+      ["#74694a", "#81734f", "#66734b", "#6c6946"],
+      [7, 18],
+      [5, 12],
+      0.045,
+      undefined,
+      { centers: meadowCenters, spreadX: 20, spreadZ: 13 },
     ),
     layer({
       id: "open-tracks",
       geometry: "patch",
       alignment: "surface",
-      opacity: 0.08,
+      opacity: 0.045,
       roughness: 0.98,
       collisionSafe: false,
       placements: trackPlacements,
@@ -516,9 +625,9 @@ const buildOpenFieldLayers = (input: TerrainVisualInput): TerrainVisualLayer[] =
         input,
         "open-rock-scree",
         "rock",
-        7,
-        ["#756e5f", "#8b806c", "#5f5a50"],
-        [0.16, 0.48],
+        4,
+        ["#716d62", "#80796d", "#5f5d56"],
+        [0.14, 0.38],
       ),
     }),
   ];
@@ -546,12 +655,30 @@ const buildForestLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
     );
   }
 
-  const ferns = scatterPlacements(input, {
+  const outsidePath = (x: number, z: number): boolean =>
+    pathPlacements.every(
+      (placement) => Math.hypot(x - placement.position.x, z - placement.position.z) > 11,
+    );
+  const understoryCenters = buildCompositionCenters(input, {
+    id: "forest-understory-composition",
+    count: 18,
+    margin: 24,
+    minimumSeparation: 22,
+    obstaclePadding: 2,
+    protectedPadding: 10,
+    accept: outsidePath,
+  });
+
+  const ferns = clusteredPlacements(input, {
     layerId: "forest-ferns",
-    count: 280,
+    count: 220,
     margin: 8,
     obstaclePadding: 1,
     protectedPadding: 4,
+    centers: understoryCenters,
+    spreadX: 22,
+    spreadZ: 16,
+    accept: outsidePath,
     create: (rng, x, z) => {
       const height = randomBetween(rng, 0.45, 1.15);
       return placementAt(
@@ -560,17 +687,21 @@ const buildForestLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
         z,
         { x: randomBetween(rng, 0.45, 0.9), y: height, z: randomBetween(rng, 0.45, 0.9) },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#2f7138", "#3f8142", "#4b8a49", "#607d43"]),
+        choose(rng, ["#365f38", "#426b3f", "#4c7146", "#5c7048"]),
         "upright",
       );
     },
   });
-  const shrubs = scatterPlacements(input, {
+  const shrubs = clusteredPlacements(input, {
     layerId: "forest-shrubs",
-    count: 125,
+    count: 88,
     margin: 10,
     obstaclePadding: 1.5,
     protectedPadding: 4.5,
+    centers: understoryCenters,
+    spreadX: 20,
+    spreadZ: 14,
+    accept: outsidePath,
     create: (rng, x, z) => {
       const size = randomBetween(rng, 0.45, 1.1);
       return placementAt(
@@ -579,7 +710,7 @@ const buildForestLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
         z,
         { x: size * randomBetween(rng, 0.9, 1.5), y: size, z: size * randomBetween(rng, 0.9, 1.5) },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#37663a", "#477543", "#527c47", "#46634a"]),
+        choose(rng, ["#3d5f3d", "#496845", "#526e4a", "#485d49"]),
         "upright",
       );
     },
@@ -597,17 +728,19 @@ const buildForestLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
     surfacePatchLayer(
       input,
       "forest-floor-patches",
-      58,
-      ["#5c5236", "#61613b", "#3d6540", "#74613a"],
+      34,
+      ["#57513d", "#5d5b42", "#465d43", "#6b5e40"],
       [5, 14],
       [4, 11],
-      0.06,
+      0.045,
+      outsidePath,
+      { centers: understoryCenters, spreadX: 18, spreadZ: 13 },
     ),
     layer({
       id: "forest-path",
       geometry: "patch",
       alignment: "surface",
-      opacity: 0.08,
+      opacity: 0.055,
       roughness: 0.98,
       collisionSafe: false,
       placements: pathPlacements,
@@ -625,13 +758,27 @@ const buildForestLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
 };
 
 const buildUrbanLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
-  const rubble = scatterPlacements(input, {
+  const sidewalkOnly = (x: number, z: number): boolean =>
+    isUrbanSidewalkPoint(x, z) && !isUrbanRoadPoint(x, z);
+  const wearCenters = buildCompositionCenters(input, {
+    id: "urban-wear-composition",
+    count: 16,
+    margin: 18,
+    minimumSeparation: 18,
+    obstaclePadding: 0.6,
+    protectedPadding: 8,
+    accept: sidewalkOnly,
+  });
+  const rubble = clusteredPlacements(input, {
     layerId: "urban-rubble",
-    count: 145,
+    count: 115,
     margin: 8,
     obstaclePadding: 1.2,
     protectedPadding: 3,
-    accept: (x, z) => isUrbanSidewalkPoint(x, z) && !isUrbanRoadPoint(x, z),
+    centers: wearCenters,
+    spreadX: 14,
+    spreadZ: 11,
+    accept: sidewalkOnly,
     create: (rng, x, z) => {
       const size = randomBetween(rng, 0.18, 0.7);
       return placementAt(
@@ -644,14 +791,14 @@ const buildUrbanLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
           z: size,
         },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#5f5b56", "#77716a", "#4c5055", "#8b8175"]),
+        choose(rng, ["#5c5a57", "#706d68", "#505358", "#7b756d"]),
         "surface",
       );
     },
   });
   const manholes = scatterPlacements(input, {
     layerId: "urban-manholes",
-    count: 22,
+    count: 18,
     margin: 16,
     obstaclePadding: -1,
     protectedPadding: 2,
@@ -670,7 +817,7 @@ const buildUrbanLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
   });
   const drains = scatterPlacements(input, {
     layerId: "urban-drains",
-    count: 30,
+    count: 24,
     margin: 14,
     obstaclePadding: 0.5,
     protectedPadding: 2.5,
@@ -686,13 +833,16 @@ const buildUrbanLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
         "upright",
       ),
   });
-  const crackWeeds = scatterPlacements(input, {
+  const crackWeeds = clusteredPlacements(input, {
     layerId: "urban-crack-weeds",
-    count: 80,
+    count: 60,
     margin: 10,
     obstaclePadding: 0.8,
     protectedPadding: 3,
-    accept: (x, z) => isUrbanSidewalkPoint(x, z),
+    centers: wearCenters,
+    spreadX: 12,
+    spreadZ: 9,
+    accept: sidewalkOnly,
     create: (rng, x, z) => {
       const height = randomBetween(rng, 0.12, 0.4);
       return placementAt(
@@ -701,7 +851,7 @@ const buildUrbanLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
         z,
         { x: randomBetween(rng, 0.08, 0.18), y: height, z: randomBetween(rng, 0.08, 0.18) },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#415f2f", "#586c39", "#354d2c"]),
+        choose(rng, ["#455a35", "#566342", "#3c4e34"]),
         "upright",
       );
     },
@@ -711,11 +861,11 @@ const buildUrbanLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
     surfacePatchLayer(
       input,
       "urban-road-wear",
-      48,
-      ["#1f2428", "#34383b", "#4a4540", "#2f3032"],
+      36,
+      ["#292d30", "#383a3b", "#46423e", "#323334"],
       [3.5, 11],
       [2.5, 8],
-      0.1,
+      0.065,
       (x, z) => isUrbanRoadPoint(x, z),
     ),
     layer({
@@ -739,12 +889,27 @@ const buildUrbanLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
 };
 
 const buildRockyLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
-  const scree = scatterPlacements(input, {
+  const outsideCombatLane = (x: number, z: number): boolean =>
+    Math.abs(z) > 42 || Math.abs(x) > input.terrain.size.x * 0.3;
+  const rockyCenters = buildCompositionCenters(input, {
+    id: "rocky-outcrop-composition",
+    count: 18,
+    margin: 26,
+    minimumSeparation: 24,
+    obstaclePadding: 3,
+    protectedPadding: 10,
+    accept: outsideCombatLane,
+  });
+  const scree = clusteredPlacements(input, {
     layerId: "rocky-scree",
-    count: 310,
+    count: 210,
     margin: 8,
     obstaclePadding: 1,
     protectedPadding: 3.5,
+    centers: rockyCenters,
+    spreadX: 24,
+    spreadZ: 17,
+    accept: outsideCombatLane,
     create: (rng, x, z) => {
       const size = randomBetween(rng, 0.12, 0.52);
       return placementAt(
@@ -757,17 +922,21 @@ const buildRockyLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
           z: size,
         },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#746d61", "#918779", "#5c5954", "#a49a88"]),
+        choose(rng, ["#716c63", "#877f74", "#605d58", "#958d7e"]),
         "surface",
       );
     },
   });
-  const shrubs = scatterPlacements(input, {
+  const shrubs = clusteredPlacements(input, {
     layerId: "rocky-shrubs",
-    count: 92,
+    count: 54,
     margin: 10,
     obstaclePadding: 1.6,
     protectedPadding: 4,
+    centers: rockyCenters,
+    spreadX: 20,
+    spreadZ: 14,
+    accept: outsideCombatLane,
     create: (rng, x, z) => {
       const size = randomBetween(rng, 0.3, 0.85);
       return placementAt(
@@ -776,17 +945,21 @@ const buildRockyLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
         z,
         { x: size * randomBetween(rng, 1, 1.5), y: size, z: size * randomBetween(rng, 0.8, 1.35) },
         rng.nextFloat() * Math.PI * 2,
-        choose(rng, ["#58613a", "#6e6a3b", "#4e5d3f", "#7b7142"]),
+        choose(rng, ["#5b6042", "#696648", "#515b45", "#746c49"]),
         "upright",
       );
     },
   });
-  const slabs = scatterPlacements(input, {
+  const slabs = clusteredPlacements(input, {
     layerId: "rocky-slabs",
-    count: 76,
+    count: 44,
     margin: 14,
     obstaclePadding: 1.8,
     protectedPadding: 4,
+    centers: rockyCenters,
+    spreadX: 21,
+    spreadZ: 15,
+    accept: outsideCombatLane,
     create: (rng, x, z) => {
       const size = randomBetween(rng, 0.55, 1.55);
       return placementAt(
@@ -805,11 +978,13 @@ const buildRockyLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
     surfacePatchLayer(
       input,
       "rocky-gravel-fans",
-      64,
-      ["#81796c", "#9b8e7a", "#6c675e", "#aa9d87"],
+      36,
+      ["#7a756c", "#8d8579", "#6c6861", "#999082"],
       [5, 16],
       [3.5, 10],
-      0.08,
+      0.055,
+      outsideCombatLane,
+      { centers: rockyCenters, spreadX: 19, spreadZ: 13 },
     ),
     layer({ id: "rocky-scree", geometry: "stone", alignment: "surface", placements: scree }),
     layer({ id: "rocky-slabs", geometry: "slab", alignment: "surface", placements: slabs }),
@@ -823,7 +998,7 @@ const buildRockyLayers = (input: TerrainVisualInput): TerrainVisualLayer[] => {
         input,
         "rocky-talus",
         "rock",
-        6,
+        5,
         ["#6b655c", "#857b6d", "#9a8f7c"],
         [0.18, 0.58],
       ),

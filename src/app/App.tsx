@@ -10,9 +10,12 @@ import {
   Clapperboard,
   Copy,
   Crosshair,
+  Ellipsis,
   Gauge,
+  Info,
   LocateFixed,
   MapIcon,
+  MousePointer2,
   Pause,
   Play,
   Plus,
@@ -34,7 +37,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ErrorInfo,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -49,7 +54,12 @@ import {
   type SquadDraft,
 } from "../domain/battle";
 import { loadContentRegistry, type ContentRegistry } from "../domain/content";
-import { DAMAGE_CAUSE_LABEL, formatTime, summarizeOutcome } from "../domain/report";
+import {
+  combatEffectiveCount,
+  DAMAGE_CAUSE_LABEL,
+  formatTime,
+  summarizeOutcome,
+} from "../domain/report";
 import { BattleScene } from "../render/BattleScene";
 import type { CameraPresetId } from "../render/battleCamera";
 import { allUnitStatesAt, unitStateAt } from "../render/timelinePlayer";
@@ -60,6 +70,8 @@ import {
   validateBattleSetupDraft,
 } from "../simulation/normalizeSetup";
 import { estimateVagueOdds } from "../simulation/odds";
+import { TerrainPicker } from "./TerrainPicker";
+import { UnitPicker } from "./UnitPicker";
 import {
   WORKER_PROTOCOL_VERSION,
   type SimulationWorkerRequest,
@@ -184,9 +196,65 @@ const LOG_EVENT_TYPES = new Set([
 
 const PLAYBACK_SPEEDS = [0.25, 1, 2, 4] as const;
 
+const SCREEN_TITLES: Record<Screen, string> = {
+  title: "Impossible Battlegrounds",
+  setup: "Battle setup — Impossible Battlegrounds",
+  loading: "Preparing battle — Impossible Battlegrounds",
+  playback: "Battle playback — Impossible Battlegrounds",
+  report: "Battle report — Impossible Battlegrounds",
+  error: "Simulation error — Impossible Battlegrounds",
+};
+
+const NAVIGABLE_SCREENS = new Set<Screen>(["title", "setup", "playback", "report", "error"]);
+
+const VISUALLY_HIDDEN_STYLE: CSSProperties = {
+  border: 0,
+  clip: "rect(0 0 0 0)",
+  height: 1,
+  margin: -1,
+  overflow: "hidden",
+  padding: 0,
+  position: "absolute",
+  whiteSpace: "nowrap",
+  width: 1,
+};
+
+const humanizeIdentifier = (value: string): string => {
+  const words = value
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .trim();
+  return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)}` : value;
+};
+
+const isEditableTarget = (target: EventTarget | null): boolean => {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  return (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    target.isContentEditable ||
+    target.closest('[role="textbox"], [contenteditable]:not([contenteditable="false"])') !== null
+  );
+};
+
 const prefersReducedMotion = (): boolean =>
   typeof window.matchMedia === "function" &&
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const useMediaQuery = (query: string): boolean => {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, [query]);
+  return matches;
+};
 
 const createSeed = (): string => {
   const array = new Uint32Array(2);
@@ -198,7 +266,7 @@ const createSquadId = (armyId: ArmyId, unitTypeId: string): string =>
   `${armyId}-${unitTypeId}-${crypto.randomUUID()}`;
 
 const totalForArmy = (army: ArmyDraft): number =>
-  army.squads.reduce((total, squad) => total + squad.count, 0);
+  army.squads.reduce((total, squad) => total + (Number.isFinite(squad.count) ? squad.count : 0), 0);
 
 const defaultSquadForUnit = (
   registry: ContentRegistry,
@@ -242,6 +310,139 @@ const applyLoadout = (
 ): SquadDraft => {
   const loadout = registry.loadoutMap.get(loadoutId)!;
   return { ...squad, loadoutId, toggles: { ...loadout.toggles } };
+};
+
+const SETUP_STORAGE_KEY = "impossible-battlegrounds.setup.v1";
+const PLAYBACK_ONBOARDING_KEY = "impossible-battlegrounds.playback-onboarding.v1";
+
+const hasSeenPlaybackOnboarding = (): boolean => {
+  try {
+    return window.localStorage.getItem(PLAYBACK_ONBOARDING_KEY) === "seen";
+  } catch {
+    return false;
+  }
+};
+
+const markPlaybackOnboardingSeen = (): void => {
+  try {
+    window.localStorage.setItem(PLAYBACK_ONBOARDING_KEY, "seen");
+  } catch {
+    // Playback remains usable when browser storage is unavailable.
+  }
+};
+
+type ScenarioPresetId = "classic" | "even-ranks" | "future-shock";
+
+const scenarioPresets: Array<{
+  id: ScenarioPresetId;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: "classic",
+    label: "Classic upset",
+    description: "100 Roman Legionaries vs 20 U.S. Army Infantry",
+  },
+  {
+    id: "even-ranks",
+    label: "Even ranks",
+    description: "30 Medieval Knights vs 30 Samurai",
+  },
+  {
+    id: "future-shock",
+    label: "Future shock",
+    description: "8 Powered Armor Champions vs 60 U.S. Marines",
+  },
+];
+
+const describeArmy = (registry: ContentRegistry, army: ArmyDraft): string => {
+  const total = totalForArmy(army);
+  if (army.squads.length === 0) {
+    return "No units";
+  }
+  if (army.squads.length === 1) {
+    const unit = registry.unitMap.get(army.squads[0]!.unitTypeId);
+    return `${total} × ${unit?.displayName ?? "units"}`;
+  }
+  return `${total} mixed units`;
+};
+
+const describeResultArmy = (
+  registry: ContentRegistry,
+  result: BattleResult,
+  armyId: ArmyId,
+): string => {
+  const names = new Set(
+    result.timeline.unitMeta
+      .filter((unit) => unit.armyId === armyId)
+      .map(
+        (unit) =>
+          registry.unitMap.get(unit.unitTypeId)?.displayName ?? humanizeIdentifier(unit.unitTypeId),
+      ),
+  );
+  return names.size === 1 ? [...names][0]! : `Army ${armyId} mixed force`;
+};
+
+const describeSquad = (
+  registry: ContentRegistry,
+  result: BattleResult,
+  squadId: string,
+): string => {
+  const meta = result.timeline.unitMeta.find((unit) => unit.squadId === squadId);
+  const unit = meta ? registry.unitMap.get(meta.unitTypeId) : undefined;
+  return unit ? `${unit.displayName} squad` : "Squad";
+};
+
+const humanizeArmyReferences = (value: string, armyALabel: string, armyBLabel: string): string =>
+  value.replace(/\bArmy ([AB])\b/g, (_match, armyId: ArmyId) =>
+    armyId === "A" ? armyALabel : armyBLabel,
+  );
+
+const createScenarioPreset = (
+  registry: ContentRegistry,
+  presetId: ScenarioPresetId,
+): BattleSetupDraft => {
+  if (presetId === "classic") {
+    return createDefaultSetup(registry);
+  }
+
+  const createSquad = (armyId: ArmyId, unitTypeId: string, count: number): SquadDraft => ({
+    ...defaultSquadForUnit(registry, unitTypeId, armyId),
+    count,
+  });
+
+  if (presetId === "even-ranks") {
+    return {
+      seed: createSeed(),
+      terrainId: "rocky_hills",
+      startingDistance: 25,
+      armyA: { squads: [createSquad("A", "medieval_knight", 30)] },
+      armyB: { squads: [createSquad("B", "samurai", 30)] },
+    };
+  }
+
+  return {
+    seed: createSeed(),
+    terrainId: "urban_blocks",
+    startingDistance: 100,
+    armyA: { squads: [createSquad("A", "powered_armor_champion", 8)] },
+    armyB: { squads: [createSquad("B", "us_marine", 60)] },
+  };
+};
+
+const loadStoredSetup = (registry: ContentRegistry): BattleSetupDraft => {
+  try {
+    const stored = window.localStorage.getItem(SETUP_STORAGE_KEY);
+    if (!stored) {
+      return createDefaultSetup(registry);
+    }
+    const parsed = JSON.parse(stored) as BattleSetupDraft;
+    return validateBattleSetupDraft(parsed, registry).length === 0
+      ? parsed
+      : createDefaultSetup(registry);
+  } catch {
+    return createDefaultSetup(registry);
+  }
 };
 
 const copyTextToClipboard = async (text: string): Promise<void> => {
@@ -463,33 +664,48 @@ const TitleScreen = ({
       <section aria-labelledby="title-card-heading" className="title-card">
         <p className="eyebrow header-eyebrow">
           <Swords size={14} />
-          deterministic sandbox
+          Deterministic 3D sandbox
         </p>
-        <h1 id="title-card-heading">Impossible Battlegrounds</h1>
-        <p>Set the matchup, run the simulation, inspect the aftermath.</p>
+        <h1 data-screen-heading id="title-card-heading" tabIndex={-1}>
+          Impossible Battlegrounds
+        </h1>
+        <p>
+          Build an impossible matchup, watch it unfold, and understand exactly why it ended the way
+          it did.
+        </p>
         <div className="title-actions">
-          <button className="primary" type="button" onClick={onStart}>
-            <Play size={18} />
-            Start battle
+          <button className="primary" type="button" onClick={onCustomize}>
+            <Plus size={18} />
+            Create a battle
           </button>
-          <button className="secondary" type="button" onClick={onCustomize}>
-            Customize setup
+          <button
+            aria-label="Start battle — watch sample"
+            className="secondary"
+            type="button"
+            onClick={onStart}
+          >
+            <Play size={18} />
+            Watch sample
           </button>
         </div>
-        <div className="title-card-meta" aria-label="Default scenario">
+        <div className="title-card-meta" aria-label="Curated sample scenario">
           <SummaryTile
             icon={<Shield size={18} />}
-            label="Army A"
+            label="Sample army A"
             tone="army-a"
-            value={`${totalForArmy(setup.armyA)} units`}
+            value={describeArmy(registry, setup.armyA)}
           />
           <SummaryTile
             icon={<Crosshair size={18} />}
-            label="Army B"
+            label="Sample army B"
             tone="army-b"
-            value={`${totalForArmy(setup.armyB)} units`}
+            value={describeArmy(registry, setup.armyB)}
           />
-          <SummaryTile icon={<MapIcon size={18} />} label="Terrain" value={terrain} />
+          <SummaryTile
+            icon={<MapIcon size={18} />}
+            label="Battlefield"
+            value={`${terrain} · ${setup.startingDistance} m`}
+          />
         </div>
       </section>
       <div className="title-card-visual" aria-hidden="true">
@@ -515,7 +731,9 @@ const AppFatalErrorScreen = ({
       <AlertTriangle size={28} />
       <div>
         <p className="eyebrow">Application error</p>
-        <h1>Something broke before the battle could continue.</h1>
+        <h1 data-screen-heading tabIndex={-1}>
+          Something broke before the battle could continue.
+        </h1>
         <p>{error.message}</p>
         {errorInfo && (
           <details>
@@ -566,26 +784,48 @@ const ArmyPanel = ({
   armyId,
   army,
   onChange,
+  hidden = false,
 }: {
   registry: ContentRegistry;
   armyId: ArmyId;
   army: ArmyDraft;
   onChange: (army: ArmyDraft) => void;
+  hidden?: boolean;
 }) => {
+  const [removedSquad, setRemovedSquad] = useState<{
+    squad: SquadDraft;
+    index: number;
+  } | null>(null);
   const updateSquad = (index: number, next: SquadDraft) => {
+    setRemovedSquad(null);
     onChange({
       squads: army.squads.map((squad, squadIndex) => (squadIndex === index ? next : squad)),
     });
   };
   const addSquad = () => {
+    setRemovedSquad(null);
     onChange({
       squads: [...army.squads, defaultSquadForUnit(registry, registry.units[0]!.id, armyId)],
     });
+  };
+  const removeSquad = (index: number) => {
+    setRemovedSquad({ squad: army.squads[index]!, index });
+    onChange({ squads: army.squads.filter((_, squadIndex) => squadIndex !== index) });
+  };
+  const undoRemove = () => {
+    if (!removedSquad) {
+      return;
+    }
+    const nextSquads = [...army.squads];
+    nextSquads.splice(removedSquad.index, 0, removedSquad.squad);
+    onChange({ squads: nextSquads });
+    setRemovedSquad(null);
   };
   return (
     <section
       className={`panel army-panel army-${armyId.toLowerCase()}`}
       aria-label={`Army ${armyId}`}
+      hidden={hidden}
     >
       <div className="army-header">
         <div className="army-mark" aria-hidden="true">
@@ -598,6 +838,17 @@ const ArmyPanel = ({
         <span className="unit-count-badge">{totalForArmy(army)} units</span>
       </div>
       <div className="squad-list">
+        {army.squads.length === 0 && (
+          <div className="army-empty-state">
+            <div aria-hidden="true" className="army-empty-icon">
+              <Plus size={18} />
+            </div>
+            <div>
+              <strong>No units in Army {armyId}</strong>
+              <p>Add a squad to make this side battle-ready.</p>
+            </div>
+          </div>
+        )}
         {army.squads.map((squad, index) => {
           const unit = registry.unitMap.get(squad.unitTypeId)!;
           const aiProfile = registry.aiProfileMap.get(unit.aiProfile)!;
@@ -606,13 +857,17 @@ const ArmyPanel = ({
           const formationName = registry.formationMap.get(squad.formationId)!.displayName;
           const rowDiagnostics = squadDiagnostics(registry, squad);
           const diagnosticId = `${squad.id}-diagnostics`;
+          const squadLabelId = `${squad.id}-label`;
           return (
-            <article
+            <fieldset
               aria-describedby={rowDiagnostics.length > 0 ? diagnosticId : undefined}
               aria-invalid={rowDiagnostics.length > 0 ? true : undefined}
               className={rowDiagnostics.length > 0 ? "squad-row has-diagnostics" : "squad-row"}
               key={squad.id}
             >
+              <legend className="visually-hidden" id={squadLabelId}>
+                Army {armyId}, squad {index + 1}: {unit.displayName}
+              </legend>
               <div className="squad-header">
                 <div>
                   <span className="squad-index">Squad {index + 1}</span>
@@ -621,13 +876,9 @@ const ArmyPanel = ({
                 <span className="role-badge">{roleLabels[squad.deploymentRole]}</span>
               </div>
               <div className="squad-main">
-                <SelectMenu
-                  label="Unit"
+                <UnitPicker
+                  units={registry.units}
                   value={squad.unitTypeId}
-                  options={registry.units.map((candidate) => ({
-                    value: candidate.id,
-                    label: candidate.displayName,
-                  }))}
                   onChange={(nextUnitTypeId) =>
                     updateSquad(index, updateSquadForUnit(registry, squad, nextUnitTypeId))
                   }
@@ -642,14 +893,16 @@ const ArmyPanel = ({
                     }
                     min={1}
                     max={2000}
+                    step={1}
                     type="number"
-                    value={squad.count}
-                    onChange={(event) =>
+                    value={Number.isFinite(squad.count) ? squad.count : ""}
+                    onChange={(event) => {
+                      const nextValue = event.target.value;
                       updateSquad(index, {
                         ...squad,
-                        count: Math.max(1, Number(event.target.value)),
-                      })
-                    }
+                        count: nextValue === "" ? Number.NaN : Number(nextValue),
+                      });
+                    }}
                   />
                 </label>
               </div>
@@ -735,7 +988,7 @@ const ArmyPanel = ({
                               })
                             }
                           />
-                          <span>{key}</span>
+                          <span>{humanizeIdentifier(key)}</span>
                         </label>
                       );
                     }
@@ -746,9 +999,12 @@ const ArmyPanel = ({
                       <SelectMenu
                         compact
                         key={key}
-                        label={key}
+                        label={humanizeIdentifier(key)}
                         value={selectedToggleValue}
-                        options={options.map((option) => ({ value: option, label: option }))}
+                        options={options.map((option) => ({
+                          value: option,
+                          label: humanizeIdentifier(option),
+                        }))}
                         onChange={(nextToggleValue) =>
                           updateSquad(index, {
                             ...squad,
@@ -762,7 +1018,7 @@ const ArmyPanel = ({
                 <div
                   className="role-strip segmented-control"
                   role="group"
-                  aria-label="Deployment role"
+                  aria-label={`Deployment role for Army ${armyId} squad ${index + 1}`}
                 >
                   {Object.entries(roleLabels).map(([role, label]) => (
                     <button
@@ -798,21 +1054,25 @@ const ArmyPanel = ({
                     aria-label={`Remove squad ${index + 1} from Army ${armyId}`}
                     title="Remove squad"
                     type="button"
-                    onClick={() =>
-                      onChange({
-                        squads: army.squads.filter((_, squadIndex) => squadIndex !== index),
-                      })
-                    }
+                    onClick={() => removeSquad(index)}
                   >
                     <Trash2 size={16} />
                   </button>
                 </div>
               </details>
               <DiagnosticsList compact diagnostics={rowDiagnostics} id={diagnosticId} />
-            </article>
+            </fieldset>
           );
         })}
       </div>
+      {removedSquad && (
+        <div aria-live="polite" className="army-undo" role="status">
+          <span>Squad removed.</span>
+          <button className="quiet" type="button" onClick={undoRemove}>
+            Undo
+          </button>
+        </div>
+      )}
       <button className="secondary action-wide" type="button" onClick={addSquad}>
         <Plus size={16} />
         Add squad
@@ -834,108 +1094,220 @@ const SetupScreen = ({
   onStart: () => void;
   onBackToTitle: () => void;
 }) => {
+  const compactLayout = useMediaQuery("(max-width: 720px)");
+  const [activeArmy, setActiveArmy] = useState<ArmyId>("A");
   const diagnostics = validateBattleSetupDraft(setup, registry);
   const odds = diagnostics.length === 0 ? estimateVagueOdds(setup, registry) : "Invalid setup";
   const warning = performanceWarningForCount(totalUnitsInDraft(setup));
   const diagnosticsId = "setup-validation-diagnostics";
+  const matchupLabel = `${describeArmy(registry, setup.armyA)} vs ${describeArmy(registry, setup.armyB)}`;
+  const handleArmyTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    const tablist = event.currentTarget.parentElement;
+    const tabs = tablist ? [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')] : [];
+    let nextTab: HTMLButtonElement | undefined;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextTab =
+        event.currentTarget.nextElementSibling instanceof HTMLButtonElement
+          ? event.currentTarget.nextElementSibling
+          : tabs.at(0);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextTab =
+        event.currentTarget.previousElementSibling instanceof HTMLButtonElement
+          ? event.currentTarget.previousElementSibling
+          : tabs.at(-1);
+    } else if (event.key === "Home") {
+      nextTab = tabs.at(0);
+    } else if (event.key === "End") {
+      nextTab = tabs.at(-1);
+    }
+    const nextArmy = nextTab?.dataset.armyId;
+    if (nextTab && (nextArmy === "A" || nextArmy === "B")) {
+      event.preventDefault();
+      setActiveArmy(nextArmy);
+      nextTab.focus();
+    }
+  };
   return (
     <main className="setup-layout">
-      <header className="setup-header">
-        <div className="header-copy">
-          <p className="eyebrow header-eyebrow">
-            <Gauge size={14} />
-            Setup
-          </p>
-          <h1>Battle setup</h1>
-          <p>Pick armies, terrain, distance, and seed.</p>
-        </div>
-        <div className="setup-header-actions">
-          <button className="secondary" type="button" onClick={onBackToTitle}>
-            <ArrowLeft size={16} />
-            Title card
-          </button>
-          <div className="identity-pill">
-            <Activity size={16} />
-            v1 simulation
+      <form
+        className="setup-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (diagnostics.length === 0) {
+            onStart();
+          }
+        }}
+      >
+        <header className="setup-header">
+          <div className="header-copy">
+            <p className="eyebrow header-eyebrow">
+              <Gauge size={14} />
+              Battle builder
+            </p>
+            <h1 data-screen-heading tabIndex={-1}>
+              Create a battle
+            </h1>
+            <p>Choose the forces. Refine the conditions. Let the simulation resolve the rest.</p>
           </div>
-        </div>
-      </header>
-      <section className="panel setup-controls command-panel">
-        <div className="setup-controls-header">
-          <div>
-            <p className="eyebrow">Scenario</p>
-            <h2>Run setup</h2>
+          <div className="setup-header-actions">
+            <button className="secondary" type="button" onClick={onBackToTitle}>
+              <ArrowLeft size={16} />
+              Home
+            </button>
+            <div className="identity-pill">
+              <Activity size={16} />
+              Deterministic engine
+            </div>
           </div>
-          <strong className="odds-pill">{odds}</strong>
-        </div>
-        <div className="setup-control-grid">
-          <SelectMenu
-            label="Terrain"
+        </header>
+
+        <section className="panel setup-controls command-panel">
+          <div className="setup-controls-header">
+            <div>
+              <p className="eyebrow">Conditions</p>
+              <h2>Shape the battlefield</h2>
+            </div>
+            <strong className="odds-pill">{odds}</strong>
+          </div>
+
+          <div className="scenario-presets" aria-label="Scenario presets">
+            <span>Start with a preset</span>
+            <div>
+              {scenarioPresets.map((preset) => (
+                <button
+                  className="preset-button"
+                  key={preset.id}
+                  title={preset.description}
+                  type="button"
+                  onClick={() => setSetup(createScenarioPreset(registry, preset.id))}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <TerrainPicker
+            terrains={registry.terrains}
             value={setup.terrainId}
-            options={registry.terrains.map((terrain) => ({
-              value: terrain.id,
-              label: terrain.displayName,
-            }))}
             onChange={(nextTerrainId) => setSetup({ ...setup, terrainId: nextTerrainId })}
           />
-          <SelectMenu
-            label="Starting distance"
-            value={String(setup.startingDistance)}
-            options={distanceOptions.map((distance) => ({
-              value: String(distance),
-              label: `${distance} meters`,
-            }))}
-            onChange={(nextDistance) =>
-              setSetup({ ...setup, startingDistance: Number(nextDistance) })
-            }
-          />
-          <label className="seed-label">
-            <span>Seed</span>
-            <input
-              aria-describedby={diagnostics.length > 0 ? diagnosticsId : undefined}
-              aria-invalid={!setup.seed.trim() ? true : undefined}
-              value={setup.seed}
-              onChange={(event) => setSetup({ ...setup, seed: event.target.value })}
+
+          <div className="setup-run-options">
+            <SelectMenu
+              label="Starting distance"
+              value={String(setup.startingDistance)}
+              options={distanceOptions.map((distance) => ({
+                value: String(distance),
+                label: `${distance} meters`,
+              }))}
+              onChange={(nextDistance) =>
+                setSetup({ ...setup, startingDistance: Number(nextDistance) })
+              }
             />
-          </label>
-          <button
-            aria-label="Randomize seed"
-            title="Randomize seed"
-            type="button"
-            onClick={() => setSetup({ ...setup, seed: createSeed() })}
+            <details className="advanced-run-options">
+              <summary>
+                <Info size={16} />
+                Reproducibility
+              </summary>
+              <div className="advanced-run-options-grid">
+                <label className="seed-label">
+                  <span>Simulation seed</span>
+                  <input
+                    aria-describedby={diagnostics.length > 0 ? diagnosticsId : undefined}
+                    aria-invalid={!setup.seed.trim() ? true : undefined}
+                    autoCapitalize="none"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={setup.seed}
+                    onChange={(event) => setSetup({ ...setup, seed: event.target.value })}
+                  />
+                </label>
+                <button
+                  aria-label="Randomize seed"
+                  title="Randomize seed"
+                  type="button"
+                  onClick={() => setSetup({ ...setup, seed: createSeed() })}
+                >
+                  <Shuffle size={18} />
+                </button>
+                <CopySeedButton className="seed-copy-button" iconOnly seed={setup.seed} />
+              </div>
+              <p>Use the same seed and setup to reproduce the exact same result.</p>
+            </details>
+          </div>
+
+          <div aria-live="polite" className="odds-row">
+            {warning && <span className="warning">{warning}</span>}
+          </div>
+          <DiagnosticsList diagnostics={diagnostics} id={diagnosticsId} />
+        </section>
+
+        <div className="army-tabs" role="tablist" aria-label="Choose army to edit">
+          {(["A", "B"] as const).map((armyId) => (
+            <button
+              aria-controls={`army-${armyId.toLowerCase()}-editor`}
+              aria-selected={activeArmy === armyId}
+              className={activeArmy === armyId ? "selected" : ""}
+              data-army-id={armyId}
+              id={`army-${armyId.toLowerCase()}-tab`}
+              key={armyId}
+              role="tab"
+              tabIndex={activeArmy === armyId ? 0 : -1}
+              type="button"
+              onClick={() => setActiveArmy(armyId)}
+              onKeyDown={handleArmyTabKeyDown}
+              onPointerDown={() => setActiveArmy(armyId)}
+            >
+              Army {armyId}
+              <span>{totalForArmy(armyId === "A" ? setup.armyA : setup.armyB)}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="armies-grid">
+          <div
+            aria-labelledby="army-a-tab"
+            hidden={compactLayout && activeArmy !== "A"}
+            id="army-a-editor"
+            role="tabpanel"
           >
-            <Shuffle size={18} />
+            <ArmyPanel
+              registry={registry}
+              armyId="A"
+              army={setup.armyA}
+              hidden={compactLayout && activeArmy !== "A"}
+              onChange={(armyA) => setSetup({ ...setup, armyA })}
+            />
+          </div>
+          <div
+            aria-labelledby="army-b-tab"
+            hidden={compactLayout && activeArmy !== "B"}
+            id="army-b-editor"
+            role="tabpanel"
+          >
+            <ArmyPanel
+              registry={registry}
+              armyId="B"
+              army={setup.armyB}
+              hidden={compactLayout && activeArmy !== "B"}
+              onChange={(armyB) => setSetup({ ...setup, armyB })}
+            />
+          </div>
+        </div>
+
+        <div className="setup-run-bar">
+          <div className="setup-run-summary">
+            <span>Ready to simulate</span>
+            <strong>{matchupLabel}</strong>
+          </div>
+          <span className="setup-run-odds">{odds}</span>
+          <button className="primary start-button" disabled={diagnostics.length > 0} type="submit">
+            <Play size={18} />
+            Run battle
           </button>
-          <CopySeedButton className="seed-copy-button" iconOnly seed={setup.seed} />
         </div>
-        <div aria-live="polite" className="odds-row">
-          {warning && <span className="warning">{warning}</span>}
-        </div>
-        <DiagnosticsList diagnostics={diagnostics} id={diagnosticsId} />
-        <button
-          className="primary start-button"
-          disabled={diagnostics.length > 0}
-          type="button"
-          onClick={() => onStart()}
-        >
-          <Play size={18} />
-          Start battle
-        </button>
-      </section>
-      <div className="armies-grid">
-        <ArmyPanel
-          registry={registry}
-          armyId="A"
-          army={setup.armyA}
-          onChange={(armyA) => setSetup({ ...setup, armyA })}
-        />
-        <ArmyPanel
-          registry={registry}
-          armyId="B"
-          army={setup.armyB}
-          onChange={(armyB) => setSetup({ ...setup, armyB })}
-        />
-      </div>
+      </form>
     </main>
   );
 };
@@ -945,7 +1317,9 @@ const LoadingScreen = ({ loading, onBack }: { loading: LoadingState; onBack: () 
   return (
     <main aria-busy="true" className="loading-screen">
       <section aria-live="polite" className="panel loading-panel" role="status">
-        <h1>Precomputing battle</h1>
+        <h1 data-screen-heading tabIndex={-1}>
+          Preparing battlefield
+        </h1>
         <p>{loading.step}</p>
         <div
           aria-label="Simulation progress"
@@ -962,7 +1336,7 @@ const LoadingScreen = ({ loading, onBack }: { loading: LoadingState; onBack: () 
         <div className="loading-actions">
           <button className="secondary" type="button" onClick={onBack}>
             <ArrowLeft size={16} />
-            Back to setup
+            Cancel simulation
           </button>
         </div>
       </section>
@@ -984,7 +1358,9 @@ const SimulationErrorScreen = ({
       <AlertTriangle size={28} />
       <div>
         <p className="eyebrow">Simulation error</p>
-        <h1>{error.title}</h1>
+        <h1 data-screen-heading tabIndex={-1}>
+          {error.title}
+        </h1>
         <p>{error.message}</p>
         <DiagnosticsList diagnostics={error.diagnostics} />
         {error.developerDetail && (
@@ -994,13 +1370,13 @@ const SimulationErrorScreen = ({
           </details>
         )}
         <div className="error-actions">
-          <button className="primary" type="button" onClick={onRetry}>
-            <RefreshCw size={16} />
-            Retry
-          </button>
-          <button className="secondary" type="button" onClick={onBack}>
+          <button className="primary" type="button" onClick={onBack}>
             <ArrowLeft size={16} />
-            Back to setup
+            Edit battle
+          </button>
+          <button className="secondary" type="button" onClick={onRetry}>
+            <RefreshCw size={16} />
+            Try again
           </button>
         </div>
       </div>
@@ -1015,6 +1391,7 @@ const BattleCanvas = ({
   developerMode,
   cameraPreset,
   selectedUnitId,
+  onCameraInteraction,
   onSelectUnit,
   sceneRef,
 }: {
@@ -1022,8 +1399,9 @@ const BattleCanvas = ({
   registry: ContentRegistry;
   time: number;
   developerMode: boolean;
-  cameraPreset: CameraPresetId;
+  cameraPreset: CameraPresetId | null;
   selectedUnitId: string | undefined;
+  onCameraInteraction: () => void;
   onSelectUnit: (id: string) => void;
   sceneRef: RefObject<BattleScene | null>;
 }) => {
@@ -1034,6 +1412,7 @@ const BattleCanvas = ({
     }
     const scene = new BattleScene(canvasRef.current, result, registry, {
       onSelectUnit,
+      onCameraInteraction,
       developerMode: false,
     });
     sceneRef.current = scene;
@@ -1049,7 +1428,7 @@ const BattleCanvas = ({
       scene.dispose();
       sceneRef.current = null;
     };
-  }, [onSelectUnit, registry, result, sceneRef]);
+  }, [onCameraInteraction, onSelectUnit, registry, result, sceneRef]);
   useEffect(() => {
     sceneRef.current?.setTime(time);
   }, [sceneRef, time]);
@@ -1060,11 +1439,14 @@ const BattleCanvas = ({
     sceneRef.current?.setSelectedUnit(selectedUnitId ?? null);
   }, [sceneRef, selectedUnitId]);
   useEffect(() => {
-    sceneRef.current?.setCameraPreset(cameraPreset);
+    if (cameraPreset) {
+      sceneRef.current?.setCameraPreset(cameraPreset);
+    }
   }, [cameraPreset, sceneRef]);
   return (
     <canvas
       aria-describedby="battle-controls-hint"
+      aria-keyshortcuts="Space ArrowLeft ArrowRight 1 2 3 4 O T C F"
       aria-label="3D battle playback"
       ref={canvasRef}
       tabIndex={0}
@@ -1080,6 +1462,7 @@ const PlaybackScreen = ({
   onRerun,
   onRunNewSeed,
   developerMode,
+  showDeveloperControls,
   setDeveloperMode,
 }: {
   registry: ContentRegistry;
@@ -1089,19 +1472,35 @@ const PlaybackScreen = ({
   onRerun: () => void;
   onRunNewSeed: () => void;
   developerMode: boolean;
+  showDeveloperControls: boolean;
   setDeveloperMode: (enabled: boolean) => void;
 }) => {
+  const coarsePointer = useMediaQuery("(pointer: coarse)");
+  const [showOnboarding, setShowOnboarding] = useState(
+    () =>
+      new URLSearchParams(window.location.search).get("dev") !== "true" &&
+      !hasSeenPlaybackOnboarding(),
+  );
   const [time, setTime] = useState(0);
   const [speed, setSpeed] = useState(1);
-  const [playing, setPlaying] = useState(() => !prefersReducedMotion());
-  const [cameraPreset, setCameraPreset] = useState<CameraPresetId>("overview");
+  const [playing, setPlaying] = useState(() => !prefersReducedMotion() && !showOnboarding);
+  const [cameraPreset, setCameraPreset] = useState<CameraPresetId | null>("overview");
   const [selectedUnitId, setSelectedUnitId] = useState(result.timeline.unitIds[0]);
+  const [captureStatus, setCaptureStatus] = useState("");
+  const [stageInteractive, setStageInteractive] = useState(() => !coarsePointer);
   const sceneRef = useRef<BattleScene | null>(null);
   const lastFrame = useRef<number | undefined>(undefined);
+  const timeRef = useRef(0);
+  const lastHudFrame = useRef(0);
+  const captureStatusTimeoutRef = useRef<number | undefined>(undefined);
 
   const selectCameraPreset = useCallback((preset: CameraPresetId) => {
     setCameraPreset(preset);
     sceneRef.current?.setCameraPreset(preset);
+  }, []);
+
+  const handleCameraInteraction = useCallback(() => {
+    setCameraPreset(null);
   }, []);
 
   useEffect(() => {
@@ -1119,18 +1518,39 @@ const PlaybackScreen = ({
     return () => media.removeEventListener("change", syncMotionPreference);
   }, []);
 
+  const seekTo = useCallback(
+    (nextTime: number) => {
+      const next = Math.min(result.timeline.duration, Math.max(0, nextTime));
+      timeRef.current = next;
+      sceneRef.current?.setTime(next);
+      setTime(next);
+    },
+    [result.timeline.duration],
+  );
+
   useEffect(() => {
+    if (!playing) {
+      lastFrame.current = undefined;
+      return undefined;
+    }
+
     let frame = 0;
     const tick = (now: number) => {
-      if (playing) {
-        const previous = lastFrame.current ?? now;
-        const delta = (now - previous) / 1000;
-        setTime((current) => Math.min(result.timeline.duration, current + delta * speed));
-        lastFrame.current = now;
-      } else {
-        lastFrame.current = now;
+      const previous = lastFrame.current ?? now;
+      const delta = (now - previous) / 1000;
+      const next = Math.min(result.timeline.duration, timeRef.current + delta * speed);
+      timeRef.current = next;
+      sceneRef.current?.setTime(next);
+      lastFrame.current = now;
+
+      if (now - lastHudFrame.current >= 80 || next >= result.timeline.duration) {
+        lastHudFrame.current = now;
+        setTime(next);
       }
-      frame = requestAnimationFrame(tick);
+
+      if (next < result.timeline.duration) {
+        frame = requestAnimationFrame(tick);
+      }
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
@@ -1145,9 +1565,17 @@ const PlaybackScreen = ({
   useEffect(() => {
     const duration = result.timeline.duration;
     const listener = (event: KeyboardEvent) => {
+      const focusedElement = document.activeElement;
+      const battlefieldHasFocus =
+        focusedElement instanceof HTMLCanvasElement &&
+        focusedElement.matches('canvas[aria-label="3D battle playback"]');
       if (
-        event.target instanceof HTMLElement &&
-        event.target.closest("button, input, select, textarea, [contenteditable]")
+        !battlefieldHasFocus ||
+        event.defaultPrevented ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        isEditableTarget(event.target)
       ) {
         return;
       }
@@ -1159,7 +1587,7 @@ const PlaybackScreen = ({
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
         const delta = event.key === "ArrowLeft" ? -5 : 5;
-        setTime((current) => Math.min(duration, Math.max(0, current + delta)));
+        seekTo(Math.min(duration, Math.max(0, timeRef.current + delta)));
         return;
       }
       const speedIndex = ["1", "2", "3", "4"].indexOf(event.key);
@@ -1180,7 +1608,27 @@ const PlaybackScreen = ({
     };
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
-  }, [result.timeline.duration, selectCameraPreset]);
+  }, [result.timeline.duration, seekTo, selectCameraPreset]);
+
+  useEffect(
+    () => () => {
+      if (captureStatusTimeoutRef.current !== undefined) {
+        window.clearTimeout(captureStatusTimeoutRef.current);
+      }
+    },
+    [],
+  );
+
+  const announceCaptureStatus = useCallback((message: string) => {
+    if (captureStatusTimeoutRef.current !== undefined) {
+      window.clearTimeout(captureStatusTimeoutRef.current);
+    }
+    setCaptureStatus(message);
+    captureStatusTimeoutRef.current = window.setTimeout(() => {
+      setCaptureStatus("");
+      captureStatusTimeoutRef.current = undefined;
+    }, 4_000);
+  }, []);
 
   const selected = selectedUnitId ? unitStateAt(result, selectedUnitId, time) : undefined;
   const selectedFinal = selectedUnitId
@@ -1284,25 +1732,61 @@ const PlaybackScreen = ({
   }, [registry.unitMap, result, time]);
 
   const capture = () => {
-    const dataUrl = sceneRef.current?.captureScreenshot();
-    if (!dataUrl) {
-      return;
+    try {
+      const dataUrl = sceneRef.current?.captureScreenshot();
+      if (!dataUrl) {
+        announceCaptureStatus("Screenshot is not ready yet. Try again in a moment.");
+        return;
+      }
+      const link = document.createElement("a");
+      link.href = dataUrl;
+      link.download = `impossible-battlegrounds-${result.resultHash}.png`;
+      link.click();
+      announceCaptureStatus("Screenshot download started.");
+    } catch {
+      announceCaptureStatus("Screenshot could not be captured. Try again.");
     }
-    const link = document.createElement("a");
-    link.href = dataUrl;
-    link.download = `impossible-battlegrounds-${result.resultHash}.png`;
-    link.click();
   };
 
   const replay = () => {
     lastFrame.current = undefined;
-    setTime(0);
+    seekTo(0);
     setPlaying(true);
   };
 
+  const beginPlayback = () => {
+    markPlaybackOnboardingSeen();
+    setShowOnboarding(false);
+    setPlaying(!prefersReducedMotion());
+    window.requestAnimationFrame(() => {
+      document.querySelector<HTMLCanvasElement>('canvas[aria-label="3D battle playback"]')?.focus();
+    });
+  };
+
+  const copySeed = async () => {
+    try {
+      await copyTextToClipboard(result.report.seed);
+      announceCaptureStatus("Seed copied.");
+    } catch {
+      announceCaptureStatus("Seed could not be copied.");
+    }
+  };
+
+  const armyALabel = describeResultArmy(registry, result, "A");
+  const armyBLabel = describeResultArmy(registry, result, "B");
+  const completionOutcome =
+    result.outcome.kind === "army_a_victory"
+      ? `${armyALabel} victory`
+      : result.outcome.kind === "army_b_victory"
+        ? `${armyBLabel} victory`
+        : summarizeOutcome(result.report);
+
   return (
     <main className="battle-layout">
-      <section className="battle-stage">
+      <h1 data-screen-heading style={VISUALLY_HIDDEN_STYLE} tabIndex={-1}>
+        Battle playback
+      </h1>
+      <section className={stageInteractive ? "battle-stage is-interactive" : "battle-stage"}>
         <BattleCanvas
           result={result}
           registry={registry}
@@ -1310,20 +1794,76 @@ const PlaybackScreen = ({
           developerMode={developerMode}
           cameraPreset={cameraPreset}
           selectedUnitId={selectedUnitId}
+          onCameraInteraction={handleCameraInteraction}
           onSelectUnit={setSelectedUnitId}
           sceneRef={sceneRef}
         />
+        {showOnboarding && (
+          <div
+            aria-labelledby="battle-onboarding-title"
+            className="battle-onboarding"
+            role="region"
+          >
+            <p className="eyebrow">Ready</p>
+            <h2 id="battle-onboarding-title">The battlefield is yours to explore.</h2>
+            <div className="battle-onboarding-steps">
+              <span>
+                <MousePointer2 size={17} />
+                Drag to orbit. Scroll or pinch to zoom.
+              </span>
+              <span>
+                <LocateFixed size={17} />
+                Select a unit to inspect and follow it.
+              </span>
+              <span>
+                <Play size={17} />
+                Control time from the playback panel.
+              </span>
+            </div>
+            <button className="primary" type="button" onClick={beginPlayback}>
+              <Play size={17} />
+              Begin playback
+            </button>
+          </div>
+        )}
+        {coarsePointer && !showOnboarding && (
+          <button
+            aria-pressed={stageInteractive}
+            className="touch-interaction-toggle"
+            type="button"
+            onClick={() => setStageInteractive((interactive) => !interactive)}
+          >
+            <MousePointer2 size={16} />
+            {stageInteractive ? "Release page scroll" : "Explore battlefield"}
+          </button>
+        )}
+        <span aria-atomic="true" aria-live="polite" className="visually-hidden">
+          {selectedDefinition
+            ? `Selected unit: ${selectedDefinition.displayName}`
+            : "No unit selected"}
+        </span>
+        {selected && selectedDefinition && !showOnboarding && (
+          <div className="selected-unit-peek">
+            <div>
+              <span>Selected unit</span>
+              <strong>{selectedDefinition.displayName}</strong>
+            </div>
+            <span>{Math.round(selected.health)} health</span>
+          </div>
+        )}
         <div className="stage-hint" id="battle-controls-hint">
-          Space play/pause · ← → scrub · 1–4 speed · O/T/C views · F focus
+          Focus the battlefield, then use Space play/pause · ← → scrub · 1–4 speed · O/T/C views · F
+          focus
         </div>
         <div
           aria-label="Camera views"
           className="camera-view-controls"
-          data-active-view={cameraPreset}
+          data-active-view={cameraPreset ?? "custom"}
           role="group"
         >
-          <span className="camera-view-label">View</span>
+          <span className="camera-view-label">{cameraPreset ? "View" : "Custom"}</span>
           <button
+            aria-label="Overview"
             aria-keyshortcuts="O"
             aria-pressed={cameraPreset === "overview"}
             className={cameraPreset === "overview" ? "selected" : ""}
@@ -1334,6 +1874,7 @@ const PlaybackScreen = ({
             <span>Overview</span>
           </button>
           <button
+            aria-label="Tactical"
             aria-keyshortcuts="T"
             aria-pressed={cameraPreset === "tactical"}
             className={cameraPreset === "tactical" ? "selected" : ""}
@@ -1344,6 +1885,7 @@ const PlaybackScreen = ({
             <span>Tactical</span>
           </button>
           <button
+            aria-label="Cinematic"
             aria-keyshortcuts="C"
             aria-pressed={cameraPreset === "cinematic"}
             className={cameraPreset === "cinematic" ? "selected" : ""}
@@ -1373,7 +1915,7 @@ const PlaybackScreen = ({
           <div className="battlefield-counts">
             <div className="army-a-count">
               <strong>{battlefieldStatus.armyALiving}</strong>
-              <span>Army A</span>
+              <span title={armyALabel}>{armyALabel}</span>
               {(battlefieldStatus.armyARouted > 0 || battlefieldStatus.armyADowned > 0) && (
                 <span className="battlefield-substat">
                   {battlefieldStatus.armyARouted > 0 && `${battlefieldStatus.armyARouted} routed`}
@@ -1386,11 +1928,11 @@ const PlaybackScreen = ({
               <strong>
                 {battlefieldStatus.livingTotal} / {battlefieldStatus.startingTotal}
               </strong>
-              <span>Total</span>
+              <span>In fight</span>
             </div>
             <div className="army-b-count">
               <strong>{battlefieldStatus.armyBLiving}</strong>
-              <span>Army B</span>
+              <span title={armyBLabel}>{armyBLabel}</span>
               {(battlefieldStatus.armyBRouted > 0 || battlefieldStatus.armyBDowned > 0) && (
                 <span className="battlefield-substat">
                   {battlefieldStatus.armyBRouted > 0 && `${battlefieldStatus.armyBRouted} routed`}
@@ -1446,14 +1988,14 @@ const PlaybackScreen = ({
             <CheckCircle2 size={18} />
             <div>
               <strong>Battle complete</strong>
-              <span>{summarizeOutcome(result.report)}</span>
+              <span>{completionOutcome}</span>
             </div>
             <button className="secondary" type="button" onClick={replay}>
               <RotateCcw size={16} />
               Replay
             </button>
             <button className="primary" type="button" onClick={onReport}>
-              Report
+              View report
             </button>
           </div>
         )}
@@ -1486,7 +2028,7 @@ const PlaybackScreen = ({
               step={0.1}
               type="range"
               value={time}
-              onChange={(event) => setTime(Number(event.target.value))}
+              onChange={(event) => seekTo(Number(event.target.value))}
             />
             {result.timeline.duration > 0 && (
               <div aria-hidden="true" className="timeline-markers">
@@ -1513,19 +2055,19 @@ const PlaybackScreen = ({
             >
               {playing ? <Pause size={18} /> : <Play size={18} />}
             </button>
-            {PLAYBACK_SPEEDS.map((value) => (
-              <button
-                className={speed === value ? "selected" : ""}
-                key={value}
-                type="button"
-                onClick={() => {
-                  setSpeed(value);
-                  setPlaying(true);
-                }}
-              >
-                {value}x
-              </button>
-            ))}
+            <span aria-label="Playback speed" className="playback-speed-group" role="group">
+              {PLAYBACK_SPEEDS.map((value) => (
+                <button
+                  aria-pressed={speed === value}
+                  className={speed === value ? "selected" : ""}
+                  key={value}
+                  type="button"
+                  onClick={() => setSpeed(value)}
+                >
+                  {value}x
+                </button>
+              ))}
+            </span>
             <button
               aria-label="Reset camera"
               title="Reset camera"
@@ -1535,6 +2077,7 @@ const PlaybackScreen = ({
               <RotateCcw size={18} />
             </button>
             <button
+              aria-describedby="screenshot-status"
               aria-label="Capture screenshot"
               title="Capture screenshot"
               type="button"
@@ -1543,39 +2086,73 @@ const PlaybackScreen = ({
               <Camera size={18} />
             </button>
           </div>
-          <div className="run-controls command-actions">
-            <button className="secondary" type="button" onClick={replay}>
-              <RotateCcw size={16} />
-              Replay
+          <span aria-live="polite" className="copy-status" id="screenshot-status" role="status">
+            {captureStatus}
+          </span>
+          <div className="playback-primary-actions">
+            <button className="primary action-wide" type="button" onClick={onReport}>
+              <SkipForward size={16} />
+              View report
             </button>
-            <button className="secondary" type="button" onClick={onRerun}>
-              <RefreshCw size={16} />
-              Re-run
-            </button>
-            <button className="secondary" type="button" onClick={onRunNewSeed}>
-              <Shuffle size={16} />
-              New seed
-            </button>
-            <CopySeedButton seed={result.report.seed} />
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button aria-label="More battle actions" className="secondary" type="button">
+                  <Ellipsis size={18} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  className="select-menu-content action-menu-content"
+                  collisionPadding={12}
+                  sideOffset={8}
+                >
+                  <DropdownMenu.Item className="action-menu-item" onSelect={replay}>
+                    <RotateCcw size={16} />
+                    Replay timeline
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item className="action-menu-item" onSelect={onRerun}>
+                    <RefreshCw size={16} />
+                    Re-run same seed
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item className="action-menu-item" onSelect={onRunNewSeed}>
+                    <Shuffle size={16} />
+                    Run a new seed
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    className="action-menu-item"
+                    onSelect={() => {
+                      void copySeed();
+                    }}
+                  >
+                    <Copy size={16} />
+                    Copy seed
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator className="action-menu-separator" />
+                  <DropdownMenu.Item className="action-menu-item" onSelect={onBackToSetup}>
+                    <ArrowLeft size={16} />
+                    Adjust battle
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
           </div>
-          <button className="primary action-wide" type="button" onClick={onReport}>
-            <SkipForward size={16} />
-            Skip to report
-          </button>
-          <button className="secondary action-wide" type="button" onClick={onBackToSetup}>
-            Return to setup
-          </button>
-          <label className="check dev-toggle">
-            <input
-              checked={developerMode}
-              type="checkbox"
-              onChange={(event) => setDeveloperMode(event.target.checked)}
-            />
-            <span>Developer mode</span>
-          </label>
+          {showDeveloperControls && (
+            <label className="check dev-toggle">
+              <input
+                checked={developerMode}
+                type="checkbox"
+                onChange={(event) => setDeveloperMode(event.target.checked)}
+              />
+              <span>Developer mode</span>
+            </label>
+          )}
         </div>
-        <section className="panel alerts-panel">
-          <h2>Battle log</h2>
+        <details className="panel alerts-panel playback-disclosure">
+          <summary>
+            <span>Battle log</span>
+            <strong>{visibleLog.length}</strong>
+          </summary>
           <div className="alert-list battle-log">
             {visibleLog.length === 0 ? (
               <p>No battle events yet.</p>
@@ -1593,7 +2170,7 @@ const PlaybackScreen = ({
               ))
             )}
           </div>
-        </section>
+        </details>
         <section className="panel inspection-panel">
           <h2>Unit inspection</h2>
           {selected && selectedDefinition && (
@@ -1601,12 +2178,13 @@ const PlaybackScreen = ({
               <dt>Unit</dt>
               <dd>{selectedDefinition.displayName}</dd>
               <dt>Army</dt>
-              <dd>{selected.armyId}</dd>
+              <dd>{selected.armyId === "A" ? armyALabel : armyBLabel}</dd>
               <dt>Squad</dt>
-              <dd>{selected.squadId}</dd>
+              <dd>{describeSquad(registry, result, selected.squadId)}</dd>
               <dt>Status</dt>
               <dd>
-                {selected.healthState}, {selected.moraleState}
+                {humanizeIdentifier(selected.healthState)},{" "}
+                {humanizeIdentifier(selected.moraleState)}
               </dd>
               <dt>Health</dt>
               <dd>
@@ -1628,27 +2206,39 @@ const PlaybackScreen = ({
                 />
                 {Math.round(selected.morale)} / 100
               </dd>
-              <dt>Ammo</dt>
-              <dd>
-                {selectedFinal
-                  ? Object.entries(selectedFinal.ammo)
-                      .map(([key, value]) => `${key}: ${value}`)
-                      .join(", ") || "None"
-                  : "None"}
-              </dd>
-              <dt>Weapon</dt>
-              <dd>{selectedFinal?.currentWeaponId ?? "Unknown"}</dd>
-              <dt>Wounds</dt>
-              <dd>
-                {selectedFinal?.wounds
-                  .map((wound) => `${wound.location} ${wound.severity}`)
-                  .join(", ") || "None"}
-              </dd>
+              {isComplete && (
+                <>
+                  <dt>Final ammo</dt>
+                  <dd>
+                    {selectedFinal
+                      ? Object.entries(selectedFinal.ammo)
+                          .map(([key, value]) => `${humanizeIdentifier(key)}: ${value}`)
+                          .join(", ") || "None"
+                      : "None"}
+                  </dd>
+                  <dt>Final weapon</dt>
+                  <dd>
+                    {selectedFinal?.currentWeaponId
+                      ? humanizeIdentifier(selectedFinal.currentWeaponId)
+                      : "Unknown"}
+                  </dd>
+                  <dt>Final wounds</dt>
+                  <dd>
+                    {selectedFinal?.wounds
+                      .map(
+                        (wound) =>
+                          `${humanizeIdentifier(wound.location)} ${humanizeIdentifier(wound.severity).toLowerCase()}`,
+                      )
+                      .join(", ") || "None"}
+                  </dd>
+                </>
+              )}
               <dt>Action</dt>
-              <dd>{selected.currentAction}</dd>
+              <dd>{humanizeIdentifier(selected.currentAction)}</dd>
               <dt>Formation</dt>
               <dd>
-                {selected.formationId} ({Math.round(selected.formationCohesion)} cohesion)
+                {humanizeIdentifier(selected.formationId)} ({Math.round(selected.formationCohesion)}{" "}
+                cohesion)
               </dd>
             </dl>
           )}
@@ -1662,7 +2252,15 @@ const CHART_WIDTH = 600;
 const CHART_HEIGHT = 150;
 const CHART_PAD_Y = 8;
 
-const StrengthChart = ({ result }: { result: BattleResult }) => {
+const StrengthChart = ({
+  result,
+  armyALabel = "Army A",
+  armyBLabel = "Army B",
+}: {
+  result: BattleResult;
+  armyALabel?: string;
+  armyBLabel?: string;
+}) => {
   const chart = useMemo(() => {
     const samples = result.timeline.samples;
     const armies = result.timeline.unitMeta.map((meta) => meta.armyId);
@@ -1721,12 +2319,12 @@ const StrengthChart = ({ result }: { result: BattleResult }) => {
   return (
     <div className="strength-chart">
       <div className="strength-chart-legend">
-        <span className="legend-army-a">Army A</span>
-        <span className="legend-army-b">Army B</span>
+        <span className="legend-army-a">{armyALabel}</span>
+        <span className="legend-army-b">{armyBLabel}</span>
         <span className="legend-max">Peak {chart.maxCount} fighting units</span>
       </div>
       <svg
-        aria-label="Fighting strength of both armies over the course of the battle"
+        aria-label={`Fighting strength over time for ${armyALabel} and ${armyBLabel}`}
         preserveAspectRatio="none"
         role="img"
         viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
@@ -1741,6 +2339,11 @@ const StrengthChart = ({ result }: { result: BattleResult }) => {
         <path className="chart-line-a" d={chart.pathA} />
         <path className="chart-line-b" d={chart.pathB} />
       </svg>
+      <p className="visually-hidden">
+        Final combat-effective strength: {armyALabel},{" "}
+        {combatEffectiveCount(result.report.armies.A)}. {armyBLabel},{" "}
+        {combatEffectiveCount(result.report.armies.B)}.
+      </p>
       <div className="strength-chart-axis">
         <span>{formatTime(0)}</span>
         <span>{formatTime(result.timeline.duration)}</span>
@@ -1750,83 +2353,168 @@ const StrengthChart = ({ result }: { result: BattleResult }) => {
 };
 
 const ReportScreen = ({
+  registry,
   result,
   onBack,
   onReplay,
   onRunNewSeed,
 }: {
+  registry: ContentRegistry;
   result: BattleResult;
   onBack: () => void;
   onReplay: () => void;
   onRunNewSeed: () => void;
 }) => {
-  const outcomeLabel = summarizeOutcome(result.report);
+  const armyALabel = describeResultArmy(registry, result, "A");
+  const armyBLabel = describeResultArmy(registry, result, "B");
+  const winningArmyId: ArmyId | null =
+    result.outcome.kind === "army_a_victory"
+      ? "A"
+      : result.outcome.kind === "army_b_victory"
+        ? "B"
+        : null;
+  const outcomeLabel = winningArmyId
+    ? `${winningArmyId === "A" ? armyALabel : armyBLabel} victory`
+    : summarizeOutcome(result.report);
+  const winningArmy = winningArmyId ? result.report.armies[winningArmyId] : null;
+  const [copyStatus, setCopyStatus] = useState("");
+  const copyReportSeed = async () => {
+    try {
+      await copyTextToClipboard(result.report.seed);
+      setCopyStatus("Seed copied.");
+    } catch {
+      setCopyStatus("Seed could not be copied.");
+    }
+  };
   return (
     <main className="report-layout">
       <header className="app-header report-header command-header">
         <div>
           <p className="eyebrow">Battle report</p>
-          <h1>{outcomeLabel}</h1>
-          <p>{result.outcome.reason}</p>
+          <h1 data-screen-heading tabIndex={-1}>
+            {outcomeLabel}
+          </h1>
+          <p className="report-matchup-line">
+            {armyALabel} <span>vs</span> {armyBLabel}
+          </p>
+          <p>{humanizeArmyReferences(result.outcome.reason, armyALabel, armyBLabel)}</p>
         </div>
         <div className="report-actions">
+          <button className="primary" type="button" onClick={onBack}>
+            <ArrowLeft size={16} />
+            Adjust battle
+          </button>
           <button className="secondary" type="button" onClick={onReplay}>
             <RotateCcw size={16} />
             Watch replay
           </button>
-          <button className="secondary" type="button" onClick={onRunNewSeed}>
-            <Shuffle size={16} />
-            New seed
-          </button>
-          <CopySeedButton seed={result.report.seed} />
-          <button className="secondary" type="button" onClick={onBack}>
-            <ArrowLeft size={16} />
-            Setup
-          </button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                aria-label="More report actions"
+                className="secondary report-more-button"
+                type="button"
+              >
+                <Ellipsis size={18} />
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                align="end"
+                className="select-menu-content action-menu-content"
+                collisionPadding={12}
+                sideOffset={8}
+              >
+                <DropdownMenu.Item className="action-menu-item" onSelect={onRunNewSeed}>
+                  <Shuffle size={16} />
+                  Run a new seed
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="action-menu-item"
+                  onSelect={() => {
+                    void copyReportSeed();
+                  }}
+                >
+                  <Copy size={16} />
+                  Copy seed
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+          <span aria-live="polite" className="report-copy-status" role="status">
+            {copyStatus}
+          </span>
         </div>
       </header>
       <section aria-label="Battle report sections" className="report-grid">
         <article className="panel report-hero wide">
-          <div>
-            <p className="eyebrow">At a glance</p>
+          <div className="report-outcome-summary">
+            <p className="eyebrow">Outcome</p>
             <h2>
-              {result.report.totalSurvivors} / {result.report.totalStartingUnits} survived
+              {winningArmy
+                ? `${combatEffectiveCount(winningArmy)} remained combat-effective`
+                : outcomeLabel}
             </h2>
+            <p>
+              {winningArmy
+                ? `The winning force began with ${winningArmy.startingUnits} units and held the field at the end of the simulation.`
+                : "Neither force secured a decisive battlefield advantage."}
+            </p>
           </div>
-          <div className="stat-grid">
-            <div>
-              <span>Units</span>
-              <strong>{result.report.totalStartingUnits}</strong>
-            </div>
-            <div>
-              <span>Survivors</span>
-              <strong>{result.report.totalSurvivors}</strong>
-            </div>
-            <div>
-              <span>Dead</span>
-              <strong>{result.report.totalDead}</strong>
-            </div>
-            <div>
-              <span>Wounded</span>
-              <strong>{result.report.totalWounded}</strong>
-            </div>
-            <div>
-              <span>Routed</span>
-              <strong>{result.report.totalRouted}</strong>
-            </div>
-            <div>
-              <span>Downed</span>
-              <strong>{result.report.armies.A.downed + result.report.armies.B.downed}</strong>
-            </div>
+          <div className="report-army-comparison">
+            {(["A", "B"] as const).map((armyId) => {
+              const army = result.report.armies[armyId];
+              const label = armyId === "A" ? armyALabel : armyBLabel;
+              return (
+                <div className={`army-${armyId.toLowerCase()}`} key={armyId}>
+                  <span>Army {armyId}</span>
+                  <strong>{label}</strong>
+                  <dl>
+                    <div>
+                      <dt>Started</dt>
+                      <dd>{army.startingUnits}</dd>
+                    </div>
+                    <div>
+                      <dt>Combat-effective</dt>
+                      <dd>{combatEffectiveCount(army)}</dd>
+                    </div>
+                    <div>
+                      <dt>Dead</dt>
+                      <dd>{army.dead}</dd>
+                    </div>
+                  </dl>
+                </div>
+              );
+            })}
           </div>
+        </article>
+        <article className="panel report-factors wide">
+          <div className="report-section-heading">
+            <p className="eyebrow">Why it happened</p>
+            <h2>Decisive factors</h2>
+          </div>
+          <ul className="factor-list">
+            {result.report.keyFactors.map((factor) => (
+              <li key={factor.label}>
+                <strong>
+                  {humanizeArmyReferences(factor.label, armyALabel, armyBLabel)}: {factor.value}
+                </strong>
+                <span>{factor.evidence}</span>
+              </li>
+            ))}
+          </ul>
         </article>
         <article className="panel wide">
           <h2>Strength over time</h2>
-          <StrengthChart result={result} />
+          <StrengthChart armyALabel={armyALabel} armyBLabel={armyBLabel} result={result} />
         </article>
         <details className="panel report-details">
-          <summary>Run details</summary>
+          <summary>Simulation details</summary>
           <dl className="report-definition-list">
+            <dt>Matchup</dt>
+            <dd>
+              {armyALabel} vs {armyBLabel}
+            </dd>
             <dt>Duration</dt>
             <dd>{formatTime(result.report.duration)}</dd>
             <dt>Terrain</dt>
@@ -1850,7 +2538,8 @@ const ReportScreen = ({
           );
           return (
             <article className={`panel army-report army-${armyId.toLowerCase()}`} key={armyId}>
-              <h2>Army {armyId}</h2>
+              <p className="eyebrow">Army {armyId}</p>
+              <h2>{armyId === "A" ? armyALabel : armyBLabel}</h2>
               <div className="stat-grid compact-stats">
                 <div>
                   <span>Start</span>
@@ -1893,25 +2582,12 @@ const ReportScreen = ({
             </article>
           );
         })}
-        <article className="panel wide">
-          <h2>Key factors</h2>
-          <ul className="factor-list">
-            {result.report.keyFactors.map((factor) => (
-              <li key={factor.label}>
-                <strong>
-                  {factor.label}: {factor.value}
-                </strong>
-                <span>{factor.evidence}</span>
-              </li>
-            ))}
-          </ul>
-        </article>
         <details className="panel report-details wide">
           <summary>Final carried ammunition</summary>
           <div className="ammo-grid">
             {(["A", "B"] as const).map((armyId) => (
               <div className={`ammo-column army-${armyId.toLowerCase()}`} key={armyId}>
-                <h3>Army {armyId}</h3>
+                <h3>{armyId === "A" ? armyALabel : armyBLabel}</h3>
                 {result.report.armies[armyId].ammo.length === 0 ? (
                   <p>No carried ammunition recorded.</p>
                 ) : (
@@ -1950,14 +2626,17 @@ const ReportScreen = ({
             <dt>First rout</dt>
             <dd>
               {result.report.morale.firstRout
-                ? `${result.report.morale.firstRout.squadId} at ${formatTime(result.report.morale.firstRout.time)}`
+                ? `${describeSquad(registry, result, result.report.morale.firstRout.squadId)} at ${formatTime(result.report.morale.firstRout.time)}`
                 : "None"}
             </dd>
             <dt>Army collapse</dt>
             <dd>
               {result.report.morale.armyCollapses.length > 0
                 ? result.report.morale.armyCollapses
-                    .map((collapse) => `Army ${collapse.armyId} at ${formatTime(collapse.time)}`)
+                    .map(
+                      (collapse) =>
+                        `${collapse.armyId === "A" ? armyALabel : armyBLabel} at ${formatTime(collapse.time)}`,
+                    )
                     .join(", ")
                 : "None"}
             </dd>
@@ -1987,21 +2666,30 @@ const ReportScreen = ({
 
 const BattleApp = () => {
   const registry = useMemo(() => loadContentRegistry(), []);
-  const [setup, setSetup] = useState<BattleSetupDraft>(() => createDefaultSetup(registry));
+  const sampleSetup = useMemo(() => createDefaultSetup(registry), [registry]);
+  const developerModeRequested = useMemo(
+    () => new URLSearchParams(window.location.search).get("dev") === "true",
+    [],
+  );
+  const [setup, setSetup] = useState<BattleSetupDraft>(() => loadStoredSetup(registry));
   const [screen, setScreen] = useState<Screen>("title");
   const [loading, setLoading] = useState<LoadingState>({
     step: "Preparing terrain...",
     progress: 0,
   });
   const [result, setResult] = useState<BattleResult | null>(null);
+  const resultRef = useRef<BattleResult | null>(null);
   const [simulationError, setSimulationError] = useState<SimulationError | null>(null);
-  const [developerMode, setDeveloperMode] = useState(
-    () => new URLSearchParams(window.location.search).get("dev") === "true",
-  );
+  const [developerMode, setDeveloperMode] = useState(developerModeRequested);
+  const [developerControlsAvailable, setDeveloperControlsAvailable] =
+    useState(developerModeRequested);
   const workerRef = useRef<Worker | null>(null);
   const activeRequestRef = useRef<string | null>(null);
   const workerTimeoutRef = useRef<number | undefined>(undefined);
   const resultTransitionTimeoutRef = useRef<number | undefined>(undefined);
+  const historyReadyRef = useRef(false);
+  const historyPopRef = useRef(false);
+  const previousScreenRef = useRef<Screen>("title");
 
   const clearSimulationTimers = useCallback(() => {
     if (workerTimeoutRef.current !== undefined) {
@@ -2022,8 +2710,82 @@ const BattleApp = () => {
   }, [clearSimulationTimers]);
 
   useEffect(() => {
+    resultRef.current = result;
+  }, [result]);
+
+  useEffect(() => {
+    const handlePopState = (event: PopStateEvent) => {
+      const state = event.state as { screen?: unknown } | null;
+      const hashValue = window.location.hash.replace(/^#/, "");
+      const stateScreen = typeof state?.screen === "string" ? state.screen : undefined;
+      const requested =
+        stateScreen === "loading" || hashValue === "preparing"
+          ? "loading"
+          : stateScreen && NAVIGABLE_SCREENS.has(stateScreen as Screen)
+            ? (stateScreen as Screen)
+            : NAVIGABLE_SCREENS.has(hashValue as Screen)
+              ? (hashValue as Screen)
+              : "title";
+      const cannotRestoreResult =
+        (requested === "playback" || requested === "report") && !resultRef.current;
+      const nextScreen =
+        requested === "loading" || requested === "error" || cannotRestoreResult
+          ? "setup"
+          : requested;
+      historyPopRef.current = true;
+      stopActiveSimulation();
+      setSimulationError(null);
+      if (nextScreen !== requested || window.location.hash !== `#${nextScreen}`) {
+        window.history.replaceState(
+          { screen: nextScreen },
+          "",
+          `${window.location.pathname}${window.location.search}#${nextScreen}`,
+        );
+      }
+      setScreen(nextScreen);
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [stopActiveSimulation]);
+
+  useEffect(() => {
+    if (!historyReadyRef.current) {
+      window.history.replaceState(
+        { screen },
+        "",
+        `${window.location.pathname}${window.location.search}#${screen}`,
+      );
+      historyReadyRef.current = true;
+      previousScreenRef.current = screen;
+      return;
+    }
+    if (historyPopRef.current) {
+      historyPopRef.current = false;
+      previousScreenRef.current = screen;
+      return;
+    }
+
+    const previous = previousScreenRef.current;
+    const method = previous === "loading" ? "replaceState" : "pushState";
+    const hash = screen === "loading" ? "preparing" : screen;
+    window.history[method](
+      { screen },
+      "",
+      `${window.location.pathname}${window.location.search}#${hash}`,
+    );
+    previousScreenRef.current = screen;
+  }, [screen]);
+
+  useEffect(() => {
     const listener = (event: KeyboardEvent) => {
-      if (event.key === "`" || event.key === "~") {
+      if (
+        (event.key === "`" || event.key === "~") &&
+        !event.repeat &&
+        !event.isComposing &&
+        !isEditableTarget(event.target)
+      ) {
+        setDeveloperControlsAvailable(true);
         setDeveloperMode((enabled) => !enabled);
       }
     };
@@ -2031,9 +2793,39 @@ const BattleApp = () => {
     return () => window.removeEventListener("keydown", listener);
   }, []);
 
+  useEffect(() => {
+    document.title = SCREEN_TITLES[screen];
+    window.scrollTo({ behavior: "auto", left: 0, top: 0 });
+    const focusFrame = window.requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>("[data-screen-heading]")?.focus({
+        preventScroll: true,
+      });
+    });
+    return () => window.cancelAnimationFrame(focusFrame);
+  }, [screen]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETUP_STORAGE_KEY, JSON.stringify(setup));
+    } catch {
+      // Device-local persistence is a convenience; the battle builder still works without it.
+    }
+  }, [setup]);
+
   const startBattle = useCallback(
     (draftOverride?: BattleSetupDraft) => {
       const draft = draftOverride ?? setup;
+      const diagnostics = validateBattleSetupDraft(draft, registry);
+      if (diagnostics.length > 0) {
+        stopActiveSimulation();
+        if (draftOverride) {
+          setSetup(draft);
+        }
+        setResult(null);
+        setSimulationError(null);
+        setScreen("setup");
+        return;
+      }
       stopActiveSimulation();
       setResult(null);
       setSimulationError(null);
@@ -2157,11 +2949,11 @@ const BattleApp = () => {
           return;
         }
         if (response.type === "validation_failure") {
-          failSimulation({
-            title: "Battle setup is invalid",
-            message: response.message,
-            diagnostics: response.diagnostics,
-          });
+          clearSimulationTimers();
+          releaseWorker();
+          activeRequestRef.current = null;
+          setSimulationError(null);
+          setScreen("setup");
           return;
         }
         if (response.type === "incompatible_request") {
@@ -2189,7 +2981,7 @@ const BattleApp = () => {
       };
       worker.postMessage(request);
     },
-    [clearSimulationTimers, setup, stopActiveSimulation],
+    [clearSimulationTimers, registry, setup, stopActiveSimulation],
   );
 
   const runNewSeed = useCallback(() => {
@@ -2210,9 +3002,13 @@ const BattleApp = () => {
     return (
       <TitleScreen
         registry={registry}
-        setup={setup}
+        setup={sampleSetup}
         onCustomize={() => setScreen("setup")}
-        onStart={() => startBattle()}
+        onStart={() => {
+          const nextSample = createDefaultSetup(registry);
+          setSetup(nextSample);
+          startBattle(nextSample);
+        }}
       />
     );
   }
@@ -2238,6 +3034,7 @@ const BattleApp = () => {
         onRerun={() => startBattle()}
         onRunNewSeed={runNewSeed}
         developerMode={developerMode}
+        showDeveloperControls={developerControlsAvailable}
         setDeveloperMode={setDeveloperMode}
       />
     );
@@ -2245,6 +3042,7 @@ const BattleApp = () => {
   if (screen === "report" && result) {
     return (
       <ReportScreen
+        registry={registry}
         result={result}
         onBack={backToSetup}
         onReplay={() => setScreen("playback")}

@@ -36,7 +36,7 @@ const startDefaultBattle = async (page: Page) => {
   await expect(page.getByRole("heading", { name: "Impossible Battlegrounds" })).toBeVisible();
   await expect(page.getByText(DEFAULT_RESULT_HASH)).toHaveCount(0);
   await page.getByRole("button", { name: /Start battle/i }).click();
-  await expect(page.getByRole("heading", { name: "Precomputing battle" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Preparing battlefield" })).toBeVisible();
   await expect(page.getByText(/victory|Winner|Result hash/i)).toHaveCount(0);
   await expect(page.getByLabel("3D battle playback")).toBeVisible({ timeout: 60_000 });
 };
@@ -154,7 +154,9 @@ test.describe("Impossible Battlegrounds battle visual stress", () => {
       await timeline.press(key);
     }
     await page.getByTitle("Reset camera").click();
-    await page.getByRole("button", { name: "Replay" }).click();
+    await page.getByRole("button", { name: "More battle actions" }).click();
+    await page.getByRole("menuitem", { name: "Replay timeline" }).click();
+    await page.keyboard.press("`");
     await page.getByLabel("Developer mode").check();
     await expect(page.getByText(`Hash ${DEFAULT_RESULT_HASH}`)).toBeVisible();
 
@@ -174,8 +176,9 @@ test.describe("Impossible Battlegrounds battle visual stress", () => {
     await expect(mobileCanvas).toBeInViewport({ ratio: 0.5 });
     await expectBattleCanvasToBePainted(page);
 
-    await page.getByRole("button", { name: /Return to setup/i }).click();
-    await expect(page.getByRole("heading", { name: "Battle setup" })).toBeVisible();
+    await page.getByRole("button", { name: "More battle actions" }).click();
+    await page.getByRole("menuitem", { name: "Adjust battle" }).click();
+    await expect(page.getByRole("heading", { name: "Create a battle" })).toBeVisible();
     expect(consoleErrors).toEqual([]);
   });
 });

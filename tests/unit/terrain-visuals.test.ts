@@ -63,10 +63,10 @@ describe("terrain visual planning", () => {
     );
 
     expect(hashes).toEqual({
-      open_field: "9b31ebc2",
-      forest: "d4699488",
-      urban_blocks: "3c76d5cd",
-      rocky_hills: "890258af",
+      open_field: "f6937892",
+      forest: "6a35ccef",
+      urban_blocks: "efc9e80e",
+      rocky_hills: "503a9e91",
     });
   });
 

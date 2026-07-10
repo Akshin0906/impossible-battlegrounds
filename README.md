@@ -25,18 +25,19 @@ npm run perf:sample
 
 ## Controls
 
-- Configure both armies from the setup screen.
+- Start from the curated sample or build a custom battle. Custom setup is preserved locally in the browser.
+- Configure both armies from the setup screen, or begin with one of the scenario presets.
 - Use Front, Support, or Flank per squad to control deterministic deployment.
-- Start battle to precompute the result before playback.
-- Orbit, pan, and zoom with mouse or trackpad in the battle view.
-- Use pause/play, 0.25x, 1x, 2x, and 4x playback controls. Keyboard: Space toggles play/pause, arrow keys scrub 5 seconds, and 1–4 select playback speed.
-- Click a unit to inspect its current timeline state.
-- Use the camera button to download a local screenshot.
-- Skip to report to bypass playback.
+- Run battle to precompute the result before playback.
+- Orbit, pan, and zoom with a mouse or trackpad in the battle view. On touch devices, choose **Explore battlefield** before manipulating the camera so vertical page scrolling remains available by default.
+- Use pause/play, 0.25x, 1x, 2x, and 4x playback controls. With the battlefield focused, Space toggles play/pause, arrow keys scrub 5 seconds, 1–4 select playback speed, and O/T/C/F select camera views.
+- Select a unit to inspect its current timeline state. Dragging the camera does not select a unit.
+- Use the camera button to download a local screenshot, or choose **View report** to bypass the remaining playback.
+- Secondary setup, playback, and report actions live in their respective More menus.
 
 ## Developer Mode
 
-Developer mode is hidden behind `?dev=true` or the `~` key. It shows seed, simulation tick, result hash, and selected unit identity during playback.
+Developer mode is hidden behind `?dev=true` or the backtick key. It shows seed, simulation tick, result hash, and selected unit identity during playback.
 
 ## GitHub Pages
 
@@ -50,6 +51,6 @@ The workflow in `.github/workflows/pages.yml` validates the repo, builds the Pag
 
 ## Limitations and Non-Goals
 
-v1 intentionally excludes multiplayer, accounts, cloud saves, campaign mode, custom unit creation, drag-and-drop placement, sound, music, replay export, sharing codes, a gore toggle, exact pre-battle win percentages, named individual soldiers, visible commander units, destructible buildings, and direct pop-culture characters or likenesses. Mobile setup and report screens are best effort; mobile 3D playback is not a release requirement.
+v1 intentionally excludes multiplayer, accounts, cloud saves, campaign mode, custom unit creation, drag-and-drop placement, sound, music, replay export, sharing codes, a gore toggle, exact pre-battle win percentages, named individual soldiers, visible commander units, destructible buildings, and direct pop-culture characters or likenesses. Setup, playback, and reporting are responsive; very large 3D battles will still run best on a desktop-class device.
 
 The simulation is evidence-informed and internally consistent, not a claim of perfect historical or military prediction.

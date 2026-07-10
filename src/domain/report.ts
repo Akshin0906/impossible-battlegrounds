@@ -1,4 +1,4 @@
-import type { BattleReport, DamageCause } from "./battle";
+import type { ArmyReport, BattleReport, DamageCause } from "./battle";
 
 export const DAMAGE_CAUSE_LABEL: Record<DamageCause, string> = {
   rifle_fire: "Projectile fire",
@@ -17,6 +17,10 @@ export const formatTime = (seconds: number): string => {
   const remainder = whole % 60;
   return `${minutes}m ${remainder.toString().padStart(2, "0")}s`;
 };
+
+export const combatEffectiveCount = (
+  army: Pick<ArmyReport, "survivors" | "routed" | "downed">,
+): number => Math.max(0, army.survivors - army.routed - army.downed);
 
 export const summarizeOutcome = (report: BattleReport): string => {
   if (report.outcome.kind === "army_a_victory") {

@@ -38,6 +38,7 @@ import {
 
 type SceneOptions = {
   onSelectUnit: (unitId: string) => void;
+  onCameraInteraction?: () => void;
   developerMode: boolean;
 };
 
@@ -70,10 +71,7 @@ type TeamTagMaterials = {
 
 type UnitMarkerGeometries = {
   ring: THREE.TorusGeometry;
-  forward: THREE.ShapeGeometry;
   selectionRing: THREE.TorusGeometry;
-  selectionBeacon: THREE.ConeGeometry;
-  selectionBracket: THREE.BoxGeometry;
 };
 
 type CameraTransition = {
@@ -124,7 +122,7 @@ export type BattleSceneDiagnostics = {
     realizedBatches: number;
   };
   camera: {
-    view: CameraPresetId;
+    view: CameraPresetId | "custom";
     position: { x: number; y: number; z: number };
     target: { x: number; y: number; z: number };
     distance: number;
@@ -143,6 +141,7 @@ export type BattleSceneDiagnostics = {
     maximumSourceParts: number;
     maximumRenderMeshes: number;
     selectedSourceParts: number | null;
+    selectionEvents: number;
   };
 };
 
@@ -150,7 +149,6 @@ type TeamVisualStyle = {
   banner: string;
   ring: string;
   trim: string;
-  glow: string;
 };
 
 type ShotEffectParts = {
@@ -177,7 +175,6 @@ type ExplosionEffect = THREE.Group & {
 
 type BloodEffectParts = {
   decal: THREE.Mesh<THREE.CircleGeometry, THREE.MeshBasicMaterial>;
-  ring: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
 };
 
 type BloodEffect = THREE.Group & {
@@ -197,14 +194,17 @@ type ScorchEffect = THREE.Mesh<THREE.CircleGeometry, THREE.MeshBasicMaterial>;
 
 const TERRAIN_TEXTURE_SIZE = 768;
 const SKY_TEXTURE_SIZE = 256;
-const SHOT_VISUAL_SECONDS = 0.28;
-const EXPLOSION_VISUAL_SECONDS = 0.58;
-const MELEE_VISUAL_SECONDS = 0.22;
+const SHOT_VISUAL_SECONDS = 0.18;
+const EXPLOSION_VISUAL_SECONDS = 0.52;
+const MELEE_VISUAL_SECONDS = 0.16;
 const HIT_FLASH_SECONDS = 0.24;
 const FALL_ANIMATION_SECONDS = 0.55;
 const CAMERA_TRANSITION_MS = 520;
-const MAX_SCORCH_DECALS = 80;
-const MAX_BLOOD_DECALS = 180;
+const UNIT_SELECTION_DRAG_THRESHOLD_PX = 6;
+const MAX_SCORCH_DECALS = 18;
+const MAX_BLOOD_DECALS = 44;
+const SCORCH_VISUAL_SECONDS = 36;
+const BLOOD_VISUAL_SECONDS = 24;
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 const PLANE_NORMAL_AXIS = new THREE.Vector3(0, 0, 1);
 const MARKER_COLOR_ROUTING = new THREE.Color("#f59e0b");
@@ -228,32 +228,32 @@ const lastEventIndexAtOrBefore = (events: BattleEvent[], time: number): number =
 
 const terrainTextureSpecs: Record<string, TerrainTextureSpec> = {
   open_field: {
-    base: "#5f8f39",
-    accents: ["#78a84a", "#3f6f2c", "#8b6f35", "#d8c27a"],
-    bumpBase: "#9f9f9f",
-    roughBase: "#e2e2e2",
+    base: "#697b4e",
+    accents: ["#778757", "#566943", "#81734e", "#a69a70"],
+    bumpBase: "#a7a7a7",
+    roughBase: "#e6e6e6",
     seed: 12713,
     horizon: "#5b7550",
   },
   forest: {
-    base: "#31552b",
-    accents: ["#477a35", "#244525", "#765d38", "#9b7b46"],
+    base: "#3d5536",
+    accents: ["#506a43", "#31482f", "#6d5d42", "#84724e"],
     bumpBase: "#868686",
     roughBase: "#e8e8e8",
     seed: 28349,
     horizon: "#46653f",
   },
   urban_blocks: {
-    base: "#656565",
-    accents: ["#4b5563", "#9ca3af", "#27272a", "#d4d4d8"],
+    base: "#696967",
+    accents: ["#555a60", "#8f9294", "#3d3d3e", "#b8b7b3"],
     bumpBase: "#949494",
     roughBase: "#c7c7c7",
     seed: 39461,
     horizon: "#5b6068",
   },
   rocky_hills: {
-    base: "#766f63",
-    accents: ["#9a8f7e", "#57534e", "#b6ad9b", "#4b5563"],
+    base: "#756f66",
+    accents: ["#8c8378", "#5f5c57", "#9f9689", "#545a5d"],
     bumpBase: "#8c8c8c",
     roughBase: "#dddddd",
     seed: 51973,
@@ -263,16 +263,14 @@ const terrainTextureSpecs: Record<string, TerrainTextureSpec> = {
 
 const teamVisuals = {
   A: {
-    banner: "#0284c7",
-    ring: "#38bdf8",
-    trim: "#e0f2fe",
-    glow: "#0ea5e9",
+    banner: "#2f6f8f",
+    ring: "#70a7bf",
+    trim: "#d6e4e8",
   },
   B: {
-    banner: "#dc2626",
-    ring: "#fb7185",
-    trim: "#fff1f2",
-    glow: "#f97316",
+    banner: "#a34f43",
+    ring: "#c7897f",
+    trim: "#eadbd5",
   },
 } satisfies Record<ArmyId, TeamVisualStyle>;
 
@@ -357,7 +355,7 @@ const createBattlefieldTexture = (
       const x = random() * canvas.width;
       const y = random() * canvas.height;
       const radius = 1 + random() * maxRadius;
-      context.globalAlpha = 0.12 + random() * 0.28;
+      context.globalAlpha = 0.07 + random() * 0.14;
       context.fillStyle =
         kind === "bump"
           ? `rgb(${95 + random() * 80}, ${95 + random() * 80}, ${95 + random() * 80})`
@@ -376,7 +374,7 @@ const createBattlefieldTexture = (
       const radiusX = maxRadius * (0.35 + random() * 0.65);
       const radiusY = radiusX * (0.38 + random() * 0.55);
       const rotation = random() * Math.PI;
-      context.globalAlpha = 0.045 + random() * 0.09;
+      context.globalAlpha = 0.035 + random() * 0.055;
       context.fillStyle =
         kind === "bump"
           ? `rgb(${105 + random() * 60}, ${105 + random() * 60}, ${105 + random() * 60})`
@@ -393,10 +391,10 @@ const createBattlefieldTexture = (
   };
 
   if (terrainId === "urban_blocks") {
-    drawMacroPatches(32, 82);
+    drawMacroPatches(22, 92);
     context.lineWidth = kind === "bump" ? 2 : 1;
     for (let offset = 0; offset <= canvas.width; offset += 64) {
-      context.globalAlpha = 0.3;
+      context.globalAlpha = 0.18;
       context.strokeStyle = kind === "bump" ? "#777777" : "#3f3f46";
       context.beginPath();
       context.moveTo(offset, 0);
@@ -405,9 +403,9 @@ const createBattlefieldTexture = (
       context.lineTo(canvas.width, offset + random() * 8 - 4);
       context.stroke();
     }
-    drawScatter(520, 5);
-    for (let index = 0; index < 36; index += 1) {
-      context.globalAlpha = kind === "bump" ? 0.28 : 0.46;
+    drawScatter(260, 5);
+    for (let index = 0; index < 18; index += 1) {
+      context.globalAlpha = kind === "bump" ? 0.16 : 0.24;
       context.strokeStyle = kind === "bump" ? "#5e5e5e" : "#27272a";
       context.lineWidth = 1 + random() * 2;
       context.beginPath();
@@ -425,10 +423,10 @@ const createBattlefieldTexture = (
       context.stroke();
     }
   } else if (terrainId === "rocky_hills") {
-    drawMacroPatches(44, 118);
-    drawScatter(720, 9);
-    for (let index = 0; index < 34; index += 1) {
-      context.globalAlpha = kind === "bump" ? 0.34 : 0.28;
+    drawMacroPatches(28, 132);
+    drawScatter(360, 9);
+    for (let index = 0; index < 20; index += 1) {
+      context.globalAlpha = kind === "bump" ? 0.2 : 0.16;
       context.strokeStyle =
         kind === "bump" ? "#b5b5b5" : spec.accents[index % spec.accents.length]!;
       context.lineWidth = 1 + random() * 3;
@@ -441,10 +439,10 @@ const createBattlefieldTexture = (
       context.stroke();
     }
   } else if (terrainId === "forest") {
-    drawMacroPatches(48, 94);
-    drawScatter(1600, 5);
-    for (let index = 0; index < 96; index += 1) {
-      context.globalAlpha = kind === "bump" ? 0.24 : 0.2;
+    drawMacroPatches(30, 108);
+    drawScatter(700, 5);
+    for (let index = 0; index < 48; index += 1) {
+      context.globalAlpha = kind === "bump" ? 0.16 : 0.13;
       context.strokeStyle = kind === "bump" ? "#656565" : "#3f2f18";
       context.lineWidth = 2 + random() * 5;
       context.beginPath();
@@ -455,10 +453,10 @@ const createBattlefieldTexture = (
       context.stroke();
     }
   } else {
-    drawMacroPatches(42, 124);
-    drawScatter(1100, 7);
-    for (let index = 0; index < 120; index += 1) {
-      context.globalAlpha = kind === "bump" ? 0.18 : 0.22;
+    drawMacroPatches(24, 138);
+    drawScatter(420, 7);
+    for (let index = 0; index < 48; index += 1) {
+      context.globalAlpha = kind === "bump" ? 0.12 : 0.14;
       context.strokeStyle = kind === "bump" ? "#b5b5b5" : spec.accents[index % 2]!;
       context.lineWidth = 1 + random() * 2;
       const x = random() * canvas.width;
@@ -494,14 +492,14 @@ const createBattlefieldRoughnessTexture = (terrainId: string): THREE.CanvasTextu
   const random = seededRandom(spec.seed + 1731);
   context.fillStyle = spec.roughBase;
   context.fillRect(0, 0, canvas.width, canvas.height);
-  const markCount = terrainId === "urban_blocks" ? 820 : terrainId === "forest" ? 1250 : 980;
+  const markCount = terrainId === "urban_blocks" ? 360 : terrainId === "forest" ? 520 : 420;
   for (let index = 0; index < markCount; index += 1) {
     const shade =
       terrainId === "urban_blocks"
         ? 140 + Math.floor(random() * 90)
         : 180 + Math.floor(random() * 70);
     const radius = 1 + random() * (terrainId === "rocky_hills" ? 12 : 8);
-    context.globalAlpha = 0.08 + random() * 0.22;
+    context.globalAlpha = 0.05 + random() * 0.12;
     context.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
     context.beginPath();
     context.ellipse(
@@ -542,9 +540,9 @@ const createSkyTexture = (terrainId: string): THREE.CanvasTexture => {
   context.fillRect(0, 0, canvas.width, canvas.height);
 
   const random = seededRandom(90210);
-  context.globalAlpha = 0.16;
+  context.globalAlpha = 0.08;
   context.strokeStyle = visualStyle.cloudColor;
-  for (let index = 0; index < 42; index += 1) {
+  for (let index = 0; index < 18; index += 1) {
     const y = random() * canvas.height * 0.58;
     const x = random() * canvas.width;
     context.lineWidth = 1 + random() * 2;
@@ -586,32 +584,24 @@ export class BattleScene {
   private readonly terrainVisualGeometries = new Map<TerrainVisualGeometry, THREE.BufferGeometry>();
   private readonly terrainObstacleGeometries = new Map<string, THREE.BufferGeometry>();
   private readonly terrainMaterials = new Map<string, THREE.MeshStandardMaterial>();
-  private readonly shotCoreGeometry = new THREE.CylinderGeometry(0.055, 0.055, 1, 8);
-  private readonly shotGlowGeometry = new THREE.CylinderGeometry(0.18, 0.18, 1, 8);
-  private readonly shotMuzzleGeometry = new THREE.SphereGeometry(0.44, 8, 6);
-  private readonly explosionCoreGeometry = new THREE.SphereGeometry(1.7, 14, 10);
+  private readonly shotCoreGeometry = new THREE.CylinderGeometry(0.035, 0.035, 1, 8);
+  private readonly shotGlowGeometry = new THREE.CylinderGeometry(0.085, 0.085, 1, 8);
+  private readonly shotMuzzleGeometry = new THREE.SphereGeometry(0.28, 8, 6);
+  private readonly explosionCoreGeometry = new THREE.SphereGeometry(1.15, 14, 10);
   private readonly explosionShellGeometry = new THREE.SphereGeometry(1, 18, 12);
   private readonly shockRingGeometry = new THREE.TorusGeometry(1, 0.04, 8, 48);
   private readonly smokeGeometry = new THREE.SphereGeometry(1.2, 12, 8);
   private readonly bloodDecalGeometry = new THREE.CircleGeometry(1, 18);
-  private readonly bloodRingGeometry = new THREE.RingGeometry(0.46, 1, 18);
   private readonly bloodDecalMaterial = new THREE.MeshBasicMaterial({
-    color: "#991b1b",
+    color: "#6f342d",
     transparent: true,
-    opacity: 0.58,
+    opacity: 0.24,
     depthWrite: false,
-  });
-  private readonly bloodRingMaterial = new THREE.MeshBasicMaterial({
-    color: "#450a0a",
-    transparent: true,
-    opacity: 0.44,
-    depthWrite: false,
-    side: THREE.DoubleSide,
   });
   private readonly scorchMaterial = new THREE.MeshBasicMaterial({
-    color: "#1c1917",
+    color: "#2f2b27",
     transparent: true,
-    opacity: 0.42,
+    opacity: 0.2,
     depthWrite: false,
   });
   private readonly shotEffectPool: ShotEffect[] = [];
@@ -626,8 +616,18 @@ export class BattleScene {
   private readonly unitDownTime = new Map<string, number>();
   private readonly unitHitTimes = new Map<string, number[]>();
   private selectedUnitId: string | null = null;
-  private activeCameraPreset: CameraPresetId = "overview";
+  private activeCameraPreset: CameraPresetId | "custom" = "overview";
   private cameraTransition: CameraTransition | null = null;
+  private controlsInteractionActive = false;
+  private pendingSelection:
+    | {
+        pointerId: number;
+        startX: number;
+        startY: number;
+        cancelled: boolean;
+      }
+    | undefined;
+  private selectionEventCount = 0;
   private cameraTargetBounds: CameraTargetBounds;
   private cameraInitialized = false;
   private readonly cameraFollowTarget = new THREE.Vector3();
@@ -681,14 +681,19 @@ export class BattleScene {
     this.controls.minPolarAngle = initialOrbit.minPolarAngle;
     this.controls.maxPolarAngle = initialOrbit.maxPolarAngle;
     this.controls.target.set(0, 4, 0);
+    this.controls.addEventListener("start", this.handleControlsStart);
     this.controls.addEventListener("change", this.handleControlsChange);
+    this.controls.addEventListener("end", this.handleControlsEnd);
     this.scene.add(this.effectGroup);
     this.scene.add(this.debugGroup);
     this.buildEventIndexes();
     this.configureScene();
     this.createTerrain();
     this.createUnits();
-    canvas.addEventListener("pointerdown", this.handlePointer);
+    canvas.addEventListener("pointerdown", this.handlePointerDown);
+    canvas.addEventListener("pointermove", this.handlePointerMove);
+    canvas.addEventListener("pointerup", this.handlePointerUp);
+    canvas.addEventListener("pointercancel", this.handlePointerCancel);
     canvas.addEventListener("webglcontextlost", this.handleContextLost);
     canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
@@ -704,6 +709,7 @@ export class BattleScene {
     }
     this.developerMode = enabled;
     this.debugGroup.visible = enabled;
+    this.syncUnits(this.currentTime);
     this.requestRender();
   }
 
@@ -713,7 +719,7 @@ export class BattleScene {
     }
     this.selectedUnitId = unitId;
     this.syncUnits(this.currentTime);
-    if (this.activeCameraPreset !== "overview" && unitId) {
+    if (this.activeCameraPreset !== "overview" && this.activeCameraPreset !== "custom" && unitId) {
       this.applyCameraPreset(this.activeCameraPreset, false);
     }
     this.requestRender();
@@ -811,10 +817,14 @@ export class BattleScene {
       throw new Error("Battle scene diagnostics are unavailable after disposal or context loss.");
     }
     const startedAt = performance.now();
+    const previousInfoAutoReset = this.renderer.info.autoReset;
+    this.renderer.info.autoReset = true;
     this.renderer.info.reset();
     this.controls.update();
     this.renderScene();
     const cpuMs = performance.now() - startedAt;
+    const renderInfo = { ...this.renderer.info.render };
+    this.renderer.info.autoReset = previousInfoAutoReset;
     const geometries = new Set<THREE.BufferGeometry>();
     const materials = new Set<THREE.Material>();
     let meshes = 0;
@@ -869,10 +879,10 @@ export class BattleScene {
       terrainId: this.result.runtimeTerrain.definition.id,
       visualVersion: TERRAIN_VISUAL_VERSION,
       render: {
-        calls: this.renderer.info.render.calls,
-        triangles: this.renderer.info.render.triangles,
-        lines: this.renderer.info.render.lines,
-        points: this.renderer.info.render.points,
+        calls: renderInfo.calls,
+        triangles: renderInfo.triangles,
+        lines: renderInfo.lines,
+        points: renderInfo.points,
         cpuMs,
       },
       memory: {
@@ -928,6 +938,7 @@ export class BattleScene {
         maximumRenderMeshes,
         selectedSourceParts:
           (selectedGroup?.userData.sourcePartCount as number | undefined) ?? null,
+        selectionEvents: this.selectionEventCount,
       },
     };
   }
@@ -1084,12 +1095,17 @@ export class BattleScene {
     this.disposed = true;
     cancelAnimationFrame(this.animationFrame);
     this.animationFrame = 0;
-    this.canvas.removeEventListener("pointerdown", this.handlePointer);
+    this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
+    this.canvas.removeEventListener("pointermove", this.handlePointerMove);
+    this.canvas.removeEventListener("pointerup", this.handlePointerUp);
+    this.canvas.removeEventListener("pointercancel", this.handlePointerCancel);
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
     document.removeEventListener("visibilitychange", this.handleVisibilityChange);
     this.resizeObserver.disconnect();
+    this.controls.removeEventListener("start", this.handleControlsStart);
     this.controls.removeEventListener("change", this.handleControlsChange);
+    this.controls.removeEventListener("end", this.handleControlsEnd);
     this.controls.dispose();
     this.disposeGpuResources();
     this.scene.clear();
@@ -1138,8 +1154,9 @@ export class BattleScene {
     sun.shadow.camera.bottom = -shadowExtentZ;
     sun.shadow.camera.near = 20;
     sun.shadow.camera.far = 620;
-    sun.shadow.bias = -0.00045;
-    sun.shadow.normalBias = 0.02;
+    sun.shadow.bias = -0.0003;
+    sun.shadow.normalBias = 0.012;
+    sun.shadow.radius = 1.6;
     this.scene.add(sun);
 
     const rim = new THREE.DirectionalLight(visualStyle.rimColor, visualStyle.rimIntensity);
@@ -1212,7 +1229,7 @@ export class BattleScene {
       map,
       bumpMap,
       roughnessMap,
-      bumpScale: terrain.id === "rocky_hills" ? 0.48 : terrain.id === "urban_blocks" ? 0.09 : 0.22,
+      bumpScale: terrain.id === "rocky_hills" ? 0.34 : terrain.id === "urban_blocks" ? 0.06 : 0.12,
       roughness: terrain.id === "urban_blocks" ? 0.82 : 0.94,
       metalness: 0,
       vertexColors: true,
@@ -1229,9 +1246,9 @@ export class BattleScene {
       const height = terrainHeightAt(terrain, worldX, worldZ);
       positions.setZ(index, height);
       const macroShade =
-        terrainNoise2D(worldX, worldZ, 150, 71) * 0.05 +
-        terrainNoise2D(worldX, worldZ, 47, 83) * 0.035;
-      const shade = THREE.MathUtils.clamp(0.94 + height * 0.02 + macroShade, 0.78, 1.06);
+        terrainNoise2D(worldX, worldZ, 150, 71) * 0.035 +
+        terrainNoise2D(worldX, worldZ, 47, 83) * 0.018;
+      const shade = THREE.MathUtils.clamp(0.96 + height * 0.014 + macroShade, 0.84, 1.04);
       colors[index * 3] = shade;
       colors[index * 3 + 1] = shade;
       colors[index * 3 + 2] = shade;
@@ -2161,10 +2178,10 @@ export class BattleScene {
       leather: material("#5c3a1f", { roughness: 0.72 }),
       metal: material("#cbd5e1", { roughness: 0.34, metalness: 0.55 }),
       energy: material(definition.visual.accentColor, {
-        roughness: 0.18,
-        metalness: 0.08,
+        roughness: 0.3,
+        metalness: 0.06,
         emissive: definition.visual.accentColor,
-        emissiveIntensity: fiction ? 0.7 : 0.2,
+        emissiveIntensity: fiction ? 0.34 : 0.08,
       }),
     };
     this.unitMaterialSets.set(definition.id, materials);
@@ -2178,16 +2195,12 @@ export class BattleScene {
     }
     const team = teamVisuals[armyId];
     const bannerMaterial = material(team.banner, {
-      roughness: 0.36,
-      metalness: 0.08,
-      emissive: team.glow,
-      emissiveIntensity: 0.14,
+      roughness: 0.58,
+      metalness: 0.03,
       side: THREE.DoubleSide,
     });
     const trimMaterial = material(team.trim, {
-      roughness: 0.42,
-      emissive: team.glow,
-      emissiveIntensity: 0.08,
+      roughness: 0.56,
     });
     const materials = { banner: bannerMaterial, trim: trimMaterial };
     this.teamTagMaterialSets.set(armyId, materials);
@@ -2198,27 +2211,9 @@ export class BattleScene {
     const scale = definition.size;
     const { banner: bannerMaterial, trim: trimMaterial } = this.createTeamTagMaterials(armyId);
     const isAnimal = definition.category === "animal";
-    const tagHeight = definition.visual.archetype === "elephant" ? 1.34 : isAnimal ? 1.08 : 1.48;
-    const pole = polishedMesh(
-      new THREE.CylinderGeometry(scale * 0.018, scale * 0.018, scale * 0.82, 8),
-      trimMaterial,
-    );
-    pole.position.set(scale * -0.36, scale * tagHeight, scale * -0.28);
-
-    const bannerShape = new THREE.Shape();
-    bannerShape.moveTo(0, scale * 0.16);
-    bannerShape.lineTo(scale * 0.3, scale * 0.09);
-    bannerShape.lineTo(scale * 0.22, 0);
-    bannerShape.lineTo(scale * 0.3, scale * -0.09);
-    bannerShape.lineTo(0, scale * -0.16);
-    bannerShape.lineTo(0, scale * 0.16);
-    const banner = polishedMesh(new THREE.ShapeGeometry(bannerShape), bannerMaterial);
-    banner.position.set(scale * -0.34, scale * (tagHeight + 0.21), scale * -0.28);
-    group.add(pole, banner);
-
     if (isAnimal) {
       const leftFlank = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.5, scale * 0.1, scale * 0.045),
+        new THREE.BoxGeometry(scale * 0.38, scale * 0.055, scale * 0.025),
         bannerMaterial,
       );
       const rightFlank = leftFlank.clone();
@@ -2231,23 +2226,21 @@ export class BattleScene {
     }
 
     const chestStripe = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.54, scale * 0.06, scale * 0.055),
+      new THREE.BoxGeometry(scale * 0.38, scale * 0.04, scale * 0.035),
       bannerMaterial,
     );
-    chestStripe.position.set(0, scale * 1.3, scale * 0.235);
+    chestStripe.position.set(0, scale * 1.28, scale * 0.23);
     const leftShoulderTag = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.16, scale * 0.08, scale * 0.22),
+      new THREE.BoxGeometry(scale * 0.12, scale * 0.045, scale * 0.16),
       bannerMaterial,
     );
-    const rightShoulderTag = leftShoulderTag.clone();
     leftShoulderTag.position.set(scale * -0.36, scale * 1.38, scale * 0.08);
-    rightShoulderTag.position.set(scale * 0.36, scale * 1.38, scale * 0.08);
     const backTag = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.38, scale * 0.08, scale * 0.04),
+      new THREE.BoxGeometry(scale * 0.28, scale * 0.04, scale * 0.025),
       trimMaterial,
     );
     backTag.position.set(0, scale * 1.26, scale * -0.24);
-    group.add(chestStripe, leftShoulderTag, rightShoulderTag, backTag);
+    group.add(chestStripe, leftShoulderTag, backTag);
   }
 
   private getUnitMarkerGeometries(scale: number): UnitMarkerGeometries {
@@ -2256,17 +2249,9 @@ export class BattleScene {
     if (cached) {
       return cached;
     }
-    const forwardShape = new THREE.Shape();
-    forwardShape.moveTo(0, scale * 0.88);
-    forwardShape.lineTo(scale * 0.16, scale * 0.52);
-    forwardShape.lineTo(scale * -0.16, scale * 0.52);
-    forwardShape.lineTo(0, scale * 0.88);
     const geometries = {
-      ring: new THREE.TorusGeometry(scale * 0.68, scale * 0.022, 6, 42),
-      forward: new THREE.ShapeGeometry(forwardShape),
-      selectionRing: new THREE.TorusGeometry(scale * 0.86, scale * 0.045, 8, 48),
-      selectionBeacon: new THREE.ConeGeometry(scale * 0.14, scale * 0.32, 4),
-      selectionBracket: new THREE.BoxGeometry(scale * 0.16, scale * 0.06, scale * 0.035),
+      ring: new THREE.TorusGeometry(scale * 0.65, scale * 0.016, 5, 36),
+      selectionRing: new THREE.TorusGeometry(scale * 0.8, scale * 0.028, 6, 42),
     };
     this.unitMarkerGeometrySets.set(key, geometries);
     return geometries;
@@ -2282,61 +2267,29 @@ export class BattleScene {
       new THREE.MeshBasicMaterial({
         color: team.ring,
         transparent: true,
-        opacity: 0.62,
+        opacity: 0.36,
         depthWrite: false,
       }),
     );
     ring.rotation.x = Math.PI / 2;
-
-    const forward = new THREE.Mesh(
-      geometries.forward,
-      new THREE.MeshBasicMaterial({
-        color: team.trim,
-        transparent: true,
-        opacity: 0.78,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      }),
-    );
-    forward.rotation.x = Math.PI / 2;
-    forward.position.y = 0.018;
+    ring.visible = false;
     const selectionMaterial = new THREE.MeshBasicMaterial({
       color: team.trim,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.7,
       depthWrite: false,
-      depthTest: false,
+      depthTest: true,
       side: THREE.DoubleSide,
     });
     const selectionGroup = new THREE.Group();
     const selectionRing = new THREE.Mesh(geometries.selectionRing, selectionMaterial);
     selectionRing.rotation.x = Math.PI / 2;
     selectionRing.renderOrder = 20;
-    const selectionBeacon = new THREE.Mesh(geometries.selectionBeacon, selectionMaterial);
-    selectionBeacon.rotation.z = Math.PI;
-    const beaconHeight =
-      definition.visual.archetype === "elephant"
-        ? 1.48
-        : definition.category === "animal"
-          ? 1.58
-          : 2.55;
-    selectionBeacon.position.y = scale * beaconHeight;
-    selectionBeacon.renderOrder = 20;
-    for (let index = 0; index < 4; index += 1) {
-      const angle = index * (Math.PI / 2);
-      const bracket = new THREE.Mesh(geometries.selectionBracket, selectionMaterial);
-      bracket.position.set(
-        Math.cos(angle) * scale * 0.86,
-        scale * 0.08,
-        Math.sin(angle) * scale * 0.86,
-      );
-      bracket.rotation.y = -angle;
-      bracket.renderOrder = 20;
-      selectionGroup.add(bracket);
-    }
-    selectionGroup.add(selectionRing, selectionBeacon);
+    selectionGroup.add(selectionRing);
     selectionGroup.visible = false;
-    marker.add(ring, forward, selectionGroup);
+    marker.add(ring, selectionGroup);
+    marker.visible = false;
+    marker.userData.ring = ring;
     marker.userData.ringMaterial = ring.material;
     marker.userData.baseRingColor = new THREE.Color(team.ring);
     marker.userData.selectionGroup = selectionGroup;
@@ -3482,7 +3435,7 @@ export class BattleScene {
       let sway = 0;
       let fallAngle = 0;
       let yawDrift = 0;
-      let scaleMultiplier = 1;
+      let hitReaction = 0;
 
       if (isDead || isDowned) {
         const fallStart = Math.min(
@@ -3496,59 +3449,66 @@ export class BattleScene {
         const side = index % 2 === 0 ? 1 : -1;
         fallAngle = side * (Math.PI / 2) * eased;
         yawDrift = side * 0.35 * eased;
-        bob = Math.sin(fallProgress * Math.PI) * 0.08 * unitSize - (isDead ? 0.09 : 0.03) * eased;
-        scaleMultiplier = isDead ? 1 - 0.14 * eased : 1;
+        bob = Math.sin(fallProgress * Math.PI) * 0.025 * unitSize - (isDead ? 0.06 : 0.02) * eased;
       } else {
         const action = state.currentAction;
         if (action === "advancing" || action === "seeking_cover" || action === "repositioning") {
-          bob = Math.abs(Math.sin(time * 7.2 + phase)) * 0.05 * unitSize;
-          sway = Math.sin(time * 7.2 + phase) * 0.035;
-          lean = 0.05;
+          bob = Math.abs(Math.sin(time * 7.2 + phase)) * 0.018 * unitSize;
+          sway = Math.sin(time * 7.2 + phase) * 0.022;
+          lean = 0.035;
         } else if (action === "charging") {
-          bob = Math.abs(Math.sin(time * 10.4 + phase)) * 0.085 * unitSize;
-          sway = Math.sin(time * 10.4 + phase) * 0.05;
-          lean = 0.17;
+          bob = Math.abs(Math.sin(time * 10.4 + phase)) * 0.03 * unitSize;
+          sway = Math.sin(time * 10.4 + phase) * 0.035;
+          lean = 0.13;
         } else if (action === "routing") {
-          bob = Math.abs(Math.sin(time * 11.3 + phase)) * 0.07 * unitSize;
-          sway = Math.sin(time * 5.6 + phase) * 0.08;
-          lean = 0.11;
+          bob = Math.abs(Math.sin(time * 11.3 + phase)) * 0.025 * unitSize;
+          sway = Math.sin(time * 5.6 + phase) * 0.05;
+          lean = 0.09;
         } else if (action === "melee") {
           const lunge = Math.max(0, Math.sin(time * 9.1 + phase));
-          lean = 0.06 + lunge * 0.17;
-          bob = lunge * 0.035 * unitSize;
-        } else if (action === "firing" || action === "reloading") {
-          bob = Math.sin(time * 1.9 + phase) * 0.008 * unitSize;
+          lean = 0.05 + lunge * 0.13;
+          bob = lunge * 0.012 * unitSize;
+        } else if (action === "firing") {
+          const recoil = Math.max(0, Math.sin(time * 8.4 + phase));
+          bob = 0;
+          lean = -recoil * 0.018;
+        } else if (action === "reloading") {
+          bob = 0;
+          lean = 0.018;
         } else {
-          bob = Math.sin(time * 1.4 + phase) * 0.012 * unitSize;
+          bob = Math.sin(time * 1.4 + phase) * 0.003 * unitSize;
         }
         if (state.healthState === "critically_wounded") {
           lean += 0.1;
         }
         const hitAge = this.recentHitAge(state.id, time);
         if (hitAge < HIT_FLASH_SECONDS) {
-          scaleMultiplier = 1 + 0.09 * (1 - hitAge / HIT_FLASH_SECONDS);
+          hitReaction = 0.055 * (1 - hitAge / HIT_FLASH_SECONDS);
         }
       }
 
       group.position.set(state.position.x, state.position.y + bob, state.position.z);
       if (forwardAxis === "z") {
-        group.rotation.set(lean, state.rotationY + yawDrift, fallAngle + sway);
+        group.rotation.set(lean - hitReaction, state.rotationY + yawDrift, fallAngle + sway);
       } else {
-        group.rotation.set(fallAngle + sway, state.rotationY - Math.PI / 2 + yawDrift, -lean);
+        group.rotation.set(
+          fallAngle + sway,
+          state.rotationY - Math.PI / 2 + yawDrift,
+          -lean + hitReaction,
+        );
       }
-      group.scale.setScalar(scaleMultiplier * visualScale);
+      group.scale.setScalar(visualScale);
 
       const marker = this.unitMarkers.get(state.id);
       if (marker) {
-        marker.visible = !isDead;
-        marker.position.set(state.position.x, state.position.y + 0.08, state.position.z);
-        marker.rotation.set(0, state.rotationY, 0);
         const isSelected = state.id === this.selectedUnitId;
-        let markerScale = isDowned ? 0.78 : 1;
-        if (isSelected && !isDead) {
-          markerScale *= 1.16 + Math.sin(time * 6.3) * 0.07;
-        }
-        marker.scale.setScalar(markerScale);
+        const isRouting = state.moraleState === "routing";
+        const showStatus = isSelected || isDowned || isRouting || this.developerMode;
+        marker.visible = !isDead && showStatus;
+        marker.position.set(state.position.x, state.position.y + 0.055, state.position.z);
+        marker.rotation.set(0, state.rotationY, 0);
+        marker.scale.setScalar(isDowned ? 0.78 : isSelected ? 1.05 : 1);
+        const ring = marker.userData.ring as THREE.Mesh | undefined;
         const ringMaterial = marker.userData.ringMaterial as THREE.MeshBasicMaterial | undefined;
         const baseRingColor = marker.userData.baseRingColor as THREE.Color | undefined;
         const selectionGroup = marker.userData.selectionGroup as THREE.Group | undefined;
@@ -3557,25 +3517,24 @@ export class BattleScene {
           | undefined;
         if (selectionGroup) {
           selectionGroup.visible = isSelected && !isDead;
-          selectionGroup.rotation.y = time * 0.8;
         }
         if (selectionMaterial) {
-          selectionMaterial.opacity = 0.82 + (Math.sin(time * 6.3) + 1) * 0.08;
+          selectionMaterial.opacity = 0.7;
         }
         if (ringMaterial && baseRingColor) {
           if (isDowned) {
             ringMaterial.color.copy(MARKER_COLOR_DOWNED);
-            ringMaterial.opacity = 0.34;
-          } else if (state.moraleState === "routing") {
+            ringMaterial.opacity = 0.28;
+          } else if (isRouting) {
             ringMaterial.color.copy(MARKER_COLOR_ROUTING);
-            ringMaterial.opacity = 0.74;
+            ringMaterial.opacity = 0.52;
           } else {
             ringMaterial.color.copy(baseRingColor);
-            ringMaterial.opacity = 0.62;
+            ringMaterial.opacity = isSelected ? 0.46 : 0.24;
           }
-          if (isSelected) {
-            ringMaterial.opacity = Math.min(1, ringMaterial.opacity + 0.3);
-          }
+        }
+        if (ring) {
+          ring.visible = !isDead && showStatus;
         }
       }
     }
@@ -3662,11 +3621,14 @@ export class BattleScene {
       index += 1
     ) {
       const event = this.scorchEvents[index]!;
+      if (time - event.time > SCORCH_VISUAL_SECONDS) {
+        continue;
+      }
       const scorch = this.getScorchEffect(scorchEffectCount);
       const groundY = terrainHeightAt(terrainDefinition, event.position!.x, event.position!.z);
       scorch.position.set(event.position!.x, groundY + 0.045, event.position!.z);
       scorch.rotation.set(-Math.PI / 2, 0, (event.tick % 23) * 0.27);
-      const radius = 2.1 + (event.tick % 7) * 0.22;
+      const radius = 1.55 + (event.tick % 7) * 0.12;
       scorch.scale.set(radius, radius, radius);
       this.effectGroup.add(scorch);
       scorchEffectCount += 1;
@@ -3679,6 +3641,9 @@ export class BattleScene {
       index += 1
     ) {
       const event = this.decalEvents[index]!;
+      if (time - event.time > BLOOD_VISUAL_SECONDS) {
+        continue;
+      }
       const stain = this.getBloodEffect(bloodEffectCount);
       const groundY =
         terrainHeightAt(terrainDefinition, event.position!.x, event.position!.z) + 0.055;
@@ -3703,9 +3668,9 @@ export class BattleScene {
     const flash = new THREE.Mesh(
       this.shotMuzzleGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#fef9c3",
+        color: "#f5e7c1",
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.48,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3714,9 +3679,9 @@ export class BattleScene {
     const ring = new THREE.Mesh(
       this.shockRingGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#e2e8f0",
+        color: "#d8d5cb",
         transparent: true,
-        opacity: 0.5,
+        opacity: 0.14,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3741,11 +3706,11 @@ export class BattleScene {
     const parts = spark.userData.parts;
     const t = THREE.MathUtils.clamp(age / MELEE_VISUAL_SECONDS, 0, 1);
     spark.position.set(x, y, z);
-    parts.flash.scale.setScalar(0.32 + t * 0.55);
-    parts.flash.material.opacity = 0.85 * (1 - t);
+    parts.flash.scale.setScalar(0.2 + t * 0.34);
+    parts.flash.material.opacity = 0.48 * (1 - t);
     parts.ring.rotation.x = Math.PI / 2;
-    parts.ring.scale.setScalar(0.4 + t * 1.15);
-    parts.ring.material.opacity = 0.5 * (1 - t);
+    parts.ring.scale.setScalar(0.28 + t * 0.62);
+    parts.ring.material.opacity = 0.14 * (1 - t);
   }
 
   private getScorchEffect(index: number): ScorchEffect {
@@ -3766,9 +3731,9 @@ export class BattleScene {
     const core = new THREE.Mesh(
       this.shotCoreGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#fff7ed",
+        color: "#f6ead0",
         transparent: true,
-        opacity: 0.95,
+        opacity: 0.68,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3777,9 +3742,9 @@ export class BattleScene {
     const glow = new THREE.Mesh(
       this.shotGlowGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#facc15",
+        color: "#d6b36a",
         transparent: true,
-        opacity: 0.36,
+        opacity: 0.1,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3788,9 +3753,9 @@ export class BattleScene {
     const muzzle = new THREE.Mesh(
       this.shotMuzzleGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#fef3c7",
+        color: "#f3dfb2",
         transparent: true,
-        opacity: 0.82,
+        opacity: 0.5,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3799,9 +3764,9 @@ export class BattleScene {
     const impact = new THREE.Mesh(
       this.shotMuzzleGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#fb923c",
+        color: "#d98755",
         transparent: true,
-        opacity: 0.7,
+        opacity: 0.34,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3831,23 +3796,30 @@ export class BattleScene {
     this.effectDirection.copy(this.effectEnd).sub(this.effectStart);
     const length = Math.max(0.001, this.effectDirection.length());
     this.effectDirection.multiplyScalar(1 / length);
-    this.effectMidpoint.copy(this.effectStart).add(this.effectEnd).multiplyScalar(0.5);
+    const travel = THREE.MathUtils.clamp(age / SHOT_VISUAL_SECONDS, 0, 1);
+    const headDistance = length * travel;
+    const tailDistance = Math.max(0, headDistance - Math.min(7, length * 0.18));
+    const tracerLength = Math.max(0.06, headDistance - tailDistance);
+    this.effectMidpoint
+      .copy(this.effectDirection)
+      .multiplyScalar((headDistance + tailDistance) * 0.5)
+      .add(this.effectStart);
     this.effectQuaternion.setFromUnitVectors(UP_AXIS, this.effectDirection);
     for (const tracer of [parts.glow, parts.core]) {
       tracer.position.copy(this.effectMidpoint);
       tracer.quaternion.copy(this.effectQuaternion);
-      tracer.scale.set(1, length, 1);
+      tracer.scale.set(1, tracerLength, 1);
     }
     parts.muzzle.position.copy(this.effectStart);
     parts.impact.position.copy(this.effectEnd);
 
     const fade = Math.max(0, 1 - age / SHOT_VISUAL_SECONDS);
-    parts.core.material.opacity = 0.96 * fade;
-    parts.glow.material.opacity = 0.38 * fade;
-    parts.muzzle.material.opacity = 0.82 * fade;
-    parts.impact.material.opacity = 0.7 * fade;
-    parts.muzzle.scale.setScalar(0.85 + (1 - fade) * 0.5);
-    parts.impact.scale.setScalar(0.65 + (1 - fade) * 0.8);
+    parts.core.material.opacity = 0.68 * fade;
+    parts.glow.material.opacity = 0.1 * fade;
+    parts.muzzle.material.opacity = 0.5 * Math.max(0, 1 - travel * 4);
+    parts.impact.material.opacity = travel > 0.82 ? 0.34 * fade : 0;
+    parts.muzzle.scale.setScalar(0.62 + travel * 0.18);
+    parts.impact.scale.setScalar(0.4 + travel * 0.36);
   }
 
   private getExplosionEffect(index: number): ExplosionEffect {
@@ -3858,9 +3830,9 @@ export class BattleScene {
     const core = new THREE.Mesh(
       this.explosionCoreGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#fef3c7",
+        color: "#f0d6aa",
         transparent: true,
-        opacity: 0.76,
+        opacity: 0.5,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3869,9 +3841,9 @@ export class BattleScene {
     const shell = new THREE.Mesh(
       this.explosionShellGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#fb923c",
+        color: "#c8784f",
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.2,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3880,9 +3852,9 @@ export class BattleScene {
     const ring = new THREE.Mesh(
       this.shockRingGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#fde047",
+        color: "#d8b878",
         transparent: true,
-        opacity: 0.48,
+        opacity: 0.12,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         toneMapped: false,
@@ -3893,9 +3865,9 @@ export class BattleScene {
     const smoke = new THREE.Mesh(
       this.smokeGeometry,
       new THREE.MeshBasicMaterial({
-        color: "#334155",
+        color: "#4b4b47",
         transparent: true,
-        opacity: 0.26,
+        opacity: 0.24,
         depthWrite: false,
       }),
     );
@@ -3910,15 +3882,15 @@ export class BattleScene {
     const parts = blast.userData.parts;
     const t = Math.max(0, Math.min(1, age / EXPLOSION_VISUAL_SECONDS));
     const out = 1 - (1 - t) * (1 - t);
-    parts.core.scale.setScalar(0.85 + out * 0.9);
-    parts.shell.scale.setScalar(2.2 + out * 4.4);
-    parts.ring.scale.setScalar(2.8 + out * 8.5);
-    parts.smoke.position.y = 0.8 + out * 3.6;
-    parts.smoke.scale.setScalar(1.2 + out * 2.4);
-    parts.core.material.opacity = 0.76 * (1 - t);
-    parts.shell.material.opacity = 0.42 * (1 - t);
-    parts.ring.material.opacity = 0.48 * (1 - t);
-    parts.smoke.material.opacity = 0.08 + 0.24 * Math.sin(t * Math.PI);
+    parts.core.scale.setScalar(0.6 + out * 0.7);
+    parts.shell.scale.setScalar(1.6 + out * 3.2);
+    parts.ring.scale.setScalar(2.2 + out * 5.4);
+    parts.smoke.position.y = 0.65 + out * 3.2;
+    parts.smoke.scale.setScalar(1 + out * 2.1);
+    parts.core.material.opacity = 0.5 * (1 - t);
+    parts.shell.material.opacity = 0.2 * (1 - t);
+    parts.ring.material.opacity = 0.12 * (1 - t);
+    parts.smoke.material.opacity = 0.07 + 0.2 * Math.sin(t * Math.PI);
   }
 
   private getBloodEffect(index: number): BloodEffect {
@@ -3928,12 +3900,9 @@ export class BattleScene {
     }
     const decal = new THREE.Mesh(this.bloodDecalGeometry, this.bloodDecalMaterial);
     decal.rotation.x = -Math.PI / 2;
-    const ring = new THREE.Mesh(this.bloodRingGeometry, this.bloodRingMaterial);
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.004;
     const stain = new THREE.Group() as BloodEffect;
-    stain.userData.parts = { decal, ring };
-    stain.add(decal, ring);
+    stain.userData.parts = { decal };
+    stain.add(decal);
     this.bloodEffectPool.push(stain);
     return stain;
   }
@@ -3946,23 +3915,73 @@ export class BattleScene {
     z: number,
     tick: number,
   ): void {
-    const parts = stain.userData.parts;
-    const radius = eventType === "wound" ? 0.52 : eventType === "unit_down" ? 0.86 : 1.16;
+    const radius = eventType === "wound" ? 0.36 : eventType === "unit_down" ? 0.58 : 0.78;
     stain.position.set(x, y, z);
     stain.rotation.y = (tick % 31) * 0.19;
     stain.scale.set(radius, radius, radius);
-    parts.ring.visible = eventType !== "wound";
   }
 
-  private readonly handlePointer = (event: PointerEvent): void => {
+  private selectUnitAtPointer(event: PointerEvent): void {
     const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
     this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const intersects = this.raycaster.intersectObjects([...this.unitGroups.values()], true);
     const unitId = intersects[0]?.object.userData.unitId as string | undefined;
     if (unitId) {
+      this.selectionEventCount += 1;
       this.options.onSelectUnit(unitId);
+    }
+  }
+
+  private readonly handlePointerDown = (event: PointerEvent): void => {
+    if (this.pendingSelection) {
+      this.pendingSelection.cancelled = true;
+      return;
+    }
+    if (!event.isPrimary || event.button !== 0) {
+      return;
+    }
+    this.pendingSelection = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      cancelled: false,
+    };
+  };
+
+  private readonly handlePointerMove = (event: PointerEvent): void => {
+    const pending = this.pendingSelection;
+    if (!pending || event.pointerId !== pending.pointerId || pending.cancelled) {
+      return;
+    }
+    const deltaX = event.clientX - pending.startX;
+    const deltaY = event.clientY - pending.startY;
+    if (
+      deltaX * deltaX + deltaY * deltaY >
+      UNIT_SELECTION_DRAG_THRESHOLD_PX * UNIT_SELECTION_DRAG_THRESHOLD_PX
+    ) {
+      pending.cancelled = true;
+    }
+  };
+
+  private readonly handlePointerUp = (event: PointerEvent): void => {
+    const pending = this.pendingSelection;
+    if (!pending || event.pointerId !== pending.pointerId) {
+      return;
+    }
+    this.pendingSelection = undefined;
+    if (!pending.cancelled) {
+      this.selectUnitAtPointer(event);
+    }
+  };
+
+  private readonly handlePointerCancel = (event: PointerEvent): void => {
+    if (this.pendingSelection?.pointerId === event.pointerId) {
+      this.pendingSelection = undefined;
     }
   };
 
@@ -3984,7 +4003,17 @@ export class BattleScene {
     this.requestRender();
   };
 
+  private readonly handleControlsStart = (): void => {
+    this.controlsInteractionActive = true;
+  };
+
   private readonly handleControlsChange = (): void => {
+    if (this.controlsInteractionActive && this.activeCameraPreset !== "custom") {
+      this.activeCameraPreset = "custom";
+      this.cameraTransition = null;
+      this.controls.enablePan = true;
+      this.options.onCameraInteraction?.();
+    }
     const clamped = clampBattleCameraTarget(this.controls.target, this.cameraTargetBounds);
     this.cameraFollowTarget.set(clamped.x, clamped.y, clamped.z);
     this.cameraFollowDelta.subVectors(this.cameraFollowTarget, this.controls.target);
@@ -3993,6 +4022,10 @@ export class BattleScene {
       this.camera.position.add(this.cameraFollowDelta);
     }
     this.requestRender();
+  };
+
+  private readonly handleControlsEnd = (): void => {
+    this.controlsInteractionActive = false;
   };
 
   private readonly handleVisibilityChange = (): void => {
@@ -4016,7 +4049,7 @@ export class BattleScene {
     this.renderer.setSize(width, height, false);
     this.camera.aspect = nextAspect;
     this.camera.updateProjectionMatrix();
-    if (this.cameraInitialized && aspectChanged) {
+    if (this.cameraInitialized && aspectChanged && this.activeCameraPreset !== "custom") {
       this.applyCameraPreset(this.activeCameraPreset, true);
       return;
     }
@@ -4072,9 +4105,7 @@ export class BattleScene {
     this.disposeGeometry(this.shockRingGeometry, resources);
     this.disposeGeometry(this.smokeGeometry, resources);
     this.disposeGeometry(this.bloodDecalGeometry, resources);
-    this.disposeGeometry(this.bloodRingGeometry, resources);
     this.disposeMaterial(this.bloodDecalMaterial, resources);
-    this.disposeMaterial(this.bloodRingMaterial, resources);
     this.disposeMaterial(this.scorchMaterial, resources);
   }
 

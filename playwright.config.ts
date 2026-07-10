@@ -3,7 +3,9 @@ import { defineConfig, devices } from "@playwright/test";
 export default defineConfig({
   testDir: "./tests/e2e",
   timeout: 120_000,
-  workers: process.env.CI ? 1 : undefined,
+  // WebGL scenes and simulation workers are intentionally heavy; capping local concurrency keeps
+  // the cross-browser matrix representative instead of starving a browser process under load.
+  workers: process.env.CI ? 1 : 2,
   expect: {
     timeout: 20_000,
   },
