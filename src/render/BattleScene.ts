@@ -9,7 +9,20 @@ import type {
   UnitDefinition,
 } from "../domain/battle";
 import type { ContentRegistry } from "../domain/content";
+import { seedToUint } from "../simulation/rng";
 import { terrainHeightAt, terrainNoise2D } from "../simulation/terrain";
+import {
+  URBAN_HORIZONTAL_ROADS,
+  URBAN_ROAD_WIDTH,
+  URBAN_SIDEWALK_WIDTH,
+  URBAN_VERTICAL_ROADS,
+} from "../simulation/urbanLayout";
+import {
+  TERRAIN_VISUAL_VERSION,
+  buildTerrainVisualPlan,
+  getTerrainVisualStyle,
+  type TerrainVisualGeometry,
+} from "./terrainVisuals";
 import { allUnitStatesAt } from "./timelinePlayer";
 
 type SceneOptions = {
@@ -43,9 +56,37 @@ type TerrainTextureSpec = {
   base: string;
   accents: string[];
   bumpBase: string;
+  roughBase: string;
   seed: number;
   horizon: string;
-  haze: string;
+};
+
+export type BattleSceneDiagnostics = {
+  terrainId: string;
+  visualVersion: number;
+  render: {
+    calls: number;
+    triangles: number;
+    lines: number;
+    points: number;
+    cpuMs: number;
+  };
+  memory: {
+    geometries: number;
+    textures: number;
+    programs: number;
+  };
+  scene: {
+    meshes: number;
+    instancedMeshes: number;
+    instances: number;
+    uniqueGeometries: number;
+    uniqueMaterials: number;
+  };
+  terrain: {
+    plannedInstances: number;
+    realizedBatches: number;
+  };
 };
 
 type TeamVisualStyle = {
@@ -97,7 +138,7 @@ type SparkEffect = THREE.Group & {
 
 type ScorchEffect = THREE.Mesh<THREE.CircleGeometry, THREE.MeshBasicMaterial>;
 
-const TERRAIN_TEXTURE_SIZE = 512;
+const TERRAIN_TEXTURE_SIZE = 768;
 const SKY_TEXTURE_SIZE = 256;
 const SHOT_VISUAL_SECONDS = 0.28;
 const EXPLOSION_VISUAL_SECONDS = 0.58;
@@ -107,6 +148,7 @@ const FALL_ANIMATION_SECONDS = 0.55;
 const MAX_SCORCH_DECALS = 80;
 const MAX_BLOOD_DECALS = 180;
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
+const PLANE_NORMAL_AXIS = new THREE.Vector3(0, 0, 1);
 const MARKER_COLOR_ROUTING = new THREE.Color("#f59e0b");
 const MARKER_COLOR_DOWNED = new THREE.Color("#9ca3af");
 
@@ -131,33 +173,33 @@ const terrainTextureSpecs: Record<string, TerrainTextureSpec> = {
     base: "#5f8f39",
     accents: ["#78a84a", "#3f6f2c", "#8b6f35", "#d8c27a"],
     bumpBase: "#9f9f9f",
+    roughBase: "#e2e2e2",
     seed: 12713,
     horizon: "#5b7550",
-    haze: "#dbe3cd",
   },
   forest: {
-    base: "#24451f",
-    accents: ["#376c2a", "#172f18", "#6b4f27", "#8b6b35"],
+    base: "#31552b",
+    accents: ["#477a35", "#244525", "#765d38", "#9b7b46"],
     bumpBase: "#868686",
+    roughBase: "#e8e8e8",
     seed: 28349,
     horizon: "#46653f",
-    haze: "#ccd8c6",
   },
   urban_blocks: {
     base: "#656565",
     accents: ["#4b5563", "#9ca3af", "#27272a", "#d4d4d8"],
     bumpBase: "#949494",
+    roughBase: "#c7c7c7",
     seed: 39461,
     horizon: "#5b6068",
-    haze: "#d4d7da",
   },
   rocky_hills: {
     base: "#766f63",
     accents: ["#9a8f7e", "#57534e", "#b6ad9b", "#4b5563"],
     bumpBase: "#8c8c8c",
+    roughBase: "#dddddd",
     seed: 51973,
     horizon: "#6d675b",
-    haze: "#dcdcd0",
   },
 };
 
@@ -198,6 +240,9 @@ const seededRandom = (initialSeed: number): (() => number) => {
   };
 };
 
+const randomBetweenSeeded = (random: () => number, min: number, max: number): number =>
+  min + (max - min) * random();
+
 const material = (
   value: string,
   options: {
@@ -233,7 +278,10 @@ const createBattlefieldTexture = (
   terrainId: string,
   kind: "color" | "bump",
 ): THREE.CanvasTexture => {
-  const spec = terrainTextureSpecs[terrainId] ?? terrainTextureSpecs.open_field;
+  const spec = terrainTextureSpecs[terrainId];
+  if (!spec) {
+    throw new Error(`Missing terrain texture spec '${terrainId}'`);
+  }
   const canvas = document.createElement("canvas");
   canvas.width = TERRAIN_TEXTURE_SIZE;
   canvas.height = TERRAIN_TEXTURE_SIZE;
@@ -263,7 +311,31 @@ const createBattlefieldTexture = (
     context.globalAlpha = 1;
   };
 
+  const drawMacroPatches = (count: number, maxRadius: number): void => {
+    for (let index = 0; index < count; index += 1) {
+      const x = random() * canvas.width;
+      const y = random() * canvas.height;
+      const radiusX = maxRadius * (0.35 + random() * 0.65);
+      const radiusY = radiusX * (0.38 + random() * 0.55);
+      const rotation = random() * Math.PI;
+      context.globalAlpha = 0.045 + random() * 0.09;
+      context.fillStyle =
+        kind === "bump"
+          ? `rgb(${105 + random() * 60}, ${105 + random() * 60}, ${105 + random() * 60})`
+          : spec.accents[index % spec.accents.length]!;
+      for (const offsetX of [-canvas.width, 0, canvas.width]) {
+        for (const offsetY of [-canvas.height, 0, canvas.height]) {
+          context.beginPath();
+          context.ellipse(x + offsetX, y + offsetY, radiusX, radiusY, rotation, 0, Math.PI * 2);
+          context.fill();
+        }
+      }
+    }
+    context.globalAlpha = 1;
+  };
+
   if (terrainId === "urban_blocks") {
+    drawMacroPatches(32, 82);
     context.lineWidth = kind === "bump" ? 2 : 1;
     for (let offset = 0; offset <= canvas.width; offset += 64) {
       context.globalAlpha = 0.3;
@@ -295,6 +367,7 @@ const createBattlefieldTexture = (
       context.stroke();
     }
   } else if (terrainId === "rocky_hills") {
+    drawMacroPatches(44, 118);
     drawScatter(720, 9);
     for (let index = 0; index < 34; index += 1) {
       context.globalAlpha = kind === "bump" ? 0.34 : 0.28;
@@ -310,6 +383,7 @@ const createBattlefieldTexture = (
       context.stroke();
     }
   } else if (terrainId === "forest") {
+    drawMacroPatches(48, 94);
     drawScatter(1600, 5);
     for (let index = 0; index < 96; index += 1) {
       context.globalAlpha = kind === "bump" ? 0.24 : 0.2;
@@ -323,6 +397,7 @@ const createBattlefieldTexture = (
       context.stroke();
     }
   } else {
+    drawMacroPatches(42, 124);
     drawScatter(1100, 7);
     for (let index = 0; index < 120; index += 1) {
       context.globalAlpha = kind === "bump" ? 0.18 : 0.22;
@@ -346,7 +421,53 @@ const createBattlefieldTexture = (
   return texture;
 };
 
-const createSkyTexture = (): THREE.CanvasTexture => {
+const createBattlefieldRoughnessTexture = (terrainId: string): THREE.CanvasTexture => {
+  const spec = terrainTextureSpecs[terrainId];
+  if (!spec) {
+    throw new Error(`Missing terrain texture spec '${terrainId}'`);
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = TERRAIN_TEXTURE_SIZE;
+  canvas.height = TERRAIN_TEXTURE_SIZE;
+  const context = canvas.getContext("2d");
+  if (!context) {
+    return new THREE.CanvasTexture(canvas);
+  }
+  const random = seededRandom(spec.seed + 1731);
+  context.fillStyle = spec.roughBase;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  const markCount = terrainId === "urban_blocks" ? 820 : terrainId === "forest" ? 1250 : 980;
+  for (let index = 0; index < markCount; index += 1) {
+    const shade =
+      terrainId === "urban_blocks"
+        ? 140 + Math.floor(random() * 90)
+        : 180 + Math.floor(random() * 70);
+    const radius = 1 + random() * (terrainId === "rocky_hills" ? 12 : 8);
+    context.globalAlpha = 0.08 + random() * 0.22;
+    context.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
+    context.beginPath();
+    context.ellipse(
+      random() * canvas.width,
+      random() * canvas.height,
+      radius * (0.7 + random() * 1.5),
+      radius,
+      random() * Math.PI,
+      0,
+      Math.PI * 2,
+    );
+    context.fill();
+  }
+  context.globalAlpha = 1;
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.colorSpace = THREE.NoColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+};
+
+const createSkyTexture = (terrainId: string): THREE.CanvasTexture => {
+  const visualStyle = getTerrainVisualStyle(terrainId);
   const canvas = document.createElement("canvas");
   canvas.width = SKY_TEXTURE_SIZE;
   canvas.height = SKY_TEXTURE_SIZE;
@@ -356,16 +477,15 @@ const createSkyTexture = (): THREE.CanvasTexture => {
   }
 
   const gradient = context.createLinearGradient(0, 0, 0, canvas.height);
-  gradient.addColorStop(0, "#7dd3fc");
-  gradient.addColorStop(0.48, "#bfdbfe");
-  gradient.addColorStop(0.74, "#fde68a");
-  gradient.addColorStop(1, "#f8fafc");
+  for (const [offset, value] of visualStyle.skyStops) {
+    gradient.addColorStop(offset, value);
+  }
   context.fillStyle = gradient;
   context.fillRect(0, 0, canvas.width, canvas.height);
 
   const random = seededRandom(90210);
   context.globalAlpha = 0.16;
-  context.strokeStyle = "#ffffff";
+  context.strokeStyle = visualStyle.cloudColor;
   for (let index = 0; index < 42; index += 1) {
     const y = random() * canvas.height * 0.58;
     const x = random() * canvas.width;
@@ -401,6 +521,9 @@ export class BattleScene {
   private readonly unitMarkers = new Map<string, THREE.Group>();
   private readonly effectGroup = new THREE.Group();
   private readonly debugGroup = new THREE.Group();
+  private readonly terrainVisualGeometries = new Map<TerrainVisualGeometry, THREE.BufferGeometry>();
+  private readonly terrainObstacleGeometries = new Map<string, THREE.BufferGeometry>();
+  private readonly terrainMaterials = new Map<string, THREE.MeshStandardMaterial>();
   private readonly shotCoreGeometry = new THREE.CylinderGeometry(0.055, 0.055, 1, 8);
   private readonly shotGlowGeometry = new THREE.CylinderGeometry(0.18, 0.18, 1, 8);
   private readonly shotMuzzleGeometry = new THREE.SphereGeometry(0.44, 8, 6);
@@ -441,6 +564,7 @@ export class BattleScene {
   private readonly unitDownTime = new Map<string, number>();
   private readonly unitHitTimes = new Map<string, number[]>();
   private selectedUnitId: string | null = null;
+  private terrainVisualInstanceCount = 0;
   private readonly effectStart = new THREE.Vector3();
   private readonly effectEnd = new THREE.Vector3();
   private readonly effectMidpoint = new THREE.Vector3();
@@ -605,6 +729,72 @@ export class BattleScene {
     return this.canvas.toDataURL("image/png");
   }
 
+  getDiagnostics(): BattleSceneDiagnostics {
+    if (this.disposed || this.contextLost) {
+      throw new Error("Battle scene diagnostics are unavailable after disposal or context loss.");
+    }
+    const startedAt = performance.now();
+    this.renderer.info.reset();
+    this.controls.update();
+    this.renderScene();
+    const cpuMs = performance.now() - startedAt;
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    let meshes = 0;
+    let instancedMeshes = 0;
+    let instances = 0;
+    let realizedBatches = 0;
+    this.scene.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) {
+        return;
+      }
+      const mesh = object as RenderableObject;
+      if (!mesh.geometry || !mesh.material) {
+        return;
+      }
+      meshes += 1;
+      geometries.add(mesh.geometry);
+      const objectMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const objectMaterial of objectMaterials) {
+        materials.add(objectMaterial);
+      }
+      if (object instanceof THREE.InstancedMesh) {
+        instancedMeshes += 1;
+        instances += object.count;
+      }
+      if (object.userData.terrainVisualLayer) {
+        realizedBatches += 1;
+      }
+    });
+    return {
+      terrainId: this.result.runtimeTerrain.definition.id,
+      visualVersion: TERRAIN_VISUAL_VERSION,
+      render: {
+        calls: this.renderer.info.render.calls,
+        triangles: this.renderer.info.render.triangles,
+        lines: this.renderer.info.render.lines,
+        points: this.renderer.info.render.points,
+        cpuMs,
+      },
+      memory: {
+        geometries: this.renderer.info.memory.geometries,
+        textures: this.renderer.info.memory.textures,
+        programs: this.renderer.info.programs?.length ?? 0,
+      },
+      scene: {
+        meshes,
+        instancedMeshes,
+        instances,
+        uniqueGeometries: geometries.size,
+        uniqueMaterials: materials.size,
+      },
+      terrain: {
+        plannedInstances: this.terrainVisualInstanceCount,
+        realizedBatches,
+      },
+    };
+  }
+
   resetCamera(): void {
     const terrain = this.result.runtimeTerrain.definition;
     const baseDistance = Math.max(118, terrain.size.z * 0.42, terrain.size.x * 0.3);
@@ -646,14 +836,25 @@ export class BattleScene {
   }
 
   private configureScene(): void {
-    this.scene.fog = new THREE.Fog("#cbd5e1", 300, 940);
-    this.scene.add(this.createSkyDome());
-    const ambient = new THREE.HemisphereLight("#f8fafc", "#475569", 1.28);
-    this.scene.add(ambient);
     const terrain = this.result.runtimeTerrain.definition;
+    const visualStyle = getTerrainVisualStyle(terrain.id);
+    const maxDimension = Math.max(terrain.size.x, terrain.size.z);
+    this.renderer.toneMappingExposure = visualStyle.exposure;
+    this.scene.fog = new THREE.Fog(
+      visualStyle.fogColor,
+      maxDimension * visualStyle.fogNearScale,
+      maxDimension * visualStyle.fogFarScale,
+    );
+    this.scene.add(this.createSkyDome());
+    const ambient = new THREE.HemisphereLight(
+      visualStyle.hemisphereSky,
+      visualStyle.hemisphereGround,
+      visualStyle.hemisphereIntensity,
+    );
+    this.scene.add(ambient);
     const shadowExtentX = Math.max(180, terrain.size.x * 0.62);
     const shadowExtentZ = Math.max(150, terrain.size.z * 0.62);
-    const sun = new THREE.DirectionalLight("#fff7ed", 3.05);
+    const sun = new THREE.DirectionalLight(visualStyle.sunColor, visualStyle.sunIntensity);
     sun.position.set(-110, 185, 95);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
@@ -667,11 +868,11 @@ export class BattleScene {
     sun.shadow.normalBias = 0.02;
     this.scene.add(sun);
 
-    const rim = new THREE.DirectionalLight("#93c5fd", 1.05);
+    const rim = new THREE.DirectionalLight(visualStyle.rimColor, visualStyle.rimIntensity);
     rim.position.set(160, 90, -180);
     this.scene.add(rim);
 
-    const lowFill = new THREE.DirectionalLight("#fed7aa", 0.55);
+    const lowFill = new THREE.DirectionalLight(visualStyle.fillColor, visualStyle.fillIntensity);
     lowFill.position.set(60, 35, 180);
     this.scene.add(lowFill);
   }
@@ -680,7 +881,7 @@ export class BattleScene {
     const dome = new THREE.Mesh(
       new THREE.SphereGeometry(980, 32, 16),
       new THREE.MeshBasicMaterial({
-        map: createSkyTexture(),
+        map: createSkyTexture(this.result.runtimeTerrain.definition.id),
         side: THREE.BackSide,
         depthWrite: false,
         depthTest: false,
@@ -703,22 +904,6 @@ export class BattleScene {
     this.scene.add(ground);
 
     if (terrain.id === "urban_blocks") {
-      const grid = new THREE.GridHelper(
-        Math.max(terrain.size.x, terrain.size.z),
-        24,
-        "#475569",
-        "#94a3b8",
-      );
-      grid.position.y = 0.08;
-      const gridMaterials: THREE.Material[] = Array.isArray(grid.material)
-        ? grid.material
-        : [grid.material];
-      for (const gridMaterial of gridMaterials) {
-        gridMaterial.transparent = true;
-        gridMaterial.opacity = 0.12;
-        gridMaterial.depthWrite = false;
-      }
-      this.scene.add(grid);
       this.addUrbanRoads(terrain);
     }
 
@@ -739,16 +924,20 @@ export class BattleScene {
   private createGroundMaterial(terrain: TerrainDefinition): THREE.MeshStandardMaterial {
     const map = createBattlefieldTexture(terrain.id, "color");
     const bumpMap = createBattlefieldTexture(terrain.id, "bump");
-    const repeatX = Math.max(4, terrain.size.x / 92);
-    const repeatZ = Math.max(3, terrain.size.z / 92);
+    const roughnessMap = createBattlefieldRoughnessTexture(terrain.id);
+    const repeatX = Math.max(3.5, terrain.size.x / 128);
+    const repeatZ = Math.max(2.5, terrain.size.z / 128);
     map.repeat.set(repeatX, repeatZ);
     bumpMap.repeat.set(repeatX, repeatZ);
+    roughnessMap.repeat.set(repeatX, repeatZ);
     map.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     bumpMap.anisotropy = map.anisotropy;
+    roughnessMap.anisotropy = map.anisotropy;
     return new THREE.MeshStandardMaterial({
       color: "#ffffff",
       map,
       bumpMap,
+      roughnessMap,
       bumpScale: terrain.id === "rocky_hills" ? 0.48 : terrain.id === "urban_blocks" ? 0.09 : 0.22,
       roughness: terrain.id === "urban_blocks" ? 0.82 : 0.94,
       metalness: 0,
@@ -780,11 +969,23 @@ export class BattleScene {
   }
 
   private addBattlefieldSurroundings(terrain: TerrainDefinition): void {
-    const spec = terrainTextureSpecs[terrain.id] ?? terrainTextureSpecs.open_field!;
-    const random = seededRandom(spec.seed + 9241);
+    const spec = terrainTextureSpecs[terrain.id];
+    if (!spec) {
+      throw new Error(`Missing terrain texture spec '${terrain.id}'`);
+    }
+    const visualStyle = getTerrainVisualStyle(terrain.id);
+    const random = seededRandom(
+      seedToUint(
+        `${this.result.normalizedSetup.seed}:${this.result.normalizedSetup.setupHash}:horizon:${terrain.id}`,
+      ),
+    );
     const maxDimension = Math.max(terrain.size.x, terrain.size.z);
 
-    this.scene.fog = new THREE.Fog(color(spec.haze), maxDimension * 0.72, maxDimension * 2.1);
+    this.scene.fog = new THREE.Fog(
+      visualStyle.fogColor,
+      maxDimension * visualStyle.fogNearScale,
+      maxDimension * visualStyle.fogFarScale,
+    );
 
     // Ring with a hole at the field footprint: battlefield relief fades flat
     // at its boundary, so a level apron meets it without cutting into valleys.
@@ -806,7 +1007,7 @@ export class BattleScene {
     outer.holes.push(hole);
 
     const apronMap = createBattlefieldTexture(terrain.id, "color");
-    apronMap.repeat.set(1 / 92, 1 / 92);
+    apronMap.repeat.set(1 / 128, 1 / 128);
     apronMap.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     const apronMaterial = new THREE.MeshStandardMaterial({
       color: "#c9c9c9",
@@ -821,17 +1022,37 @@ export class BattleScene {
     apron.receiveShadow = true;
     this.scene.add(apron);
 
-    const isUrban = terrain.id === "urban_blocks";
-    const count = isUrban ? 44 : 34;
-    const geometry = isUrban
-      ? new THREE.BoxGeometry(1, 1, 1)
-      : new THREE.DodecahedronGeometry(1, 0);
-    const backdrop = new THREE.InstancedMesh(
-      geometry,
-      material(spec.horizon, { roughness: 1 }),
-      count,
-    );
+    const count =
+      terrain.id === "forest"
+        ? 104
+        : terrain.id === "rocky_hills"
+          ? 52
+          : terrain.id === "urban_blocks"
+            ? 44
+            : 42;
+    const geometry =
+      terrain.id === "urban_blocks"
+        ? this.getTerrainVisualGeometry("box")
+        : terrain.id === "forest"
+          ? this.getTerrainObstacleGeometry("forest-horizon", () => new THREE.ConeGeometry(1, 1, 7))
+          : terrain.id === "rocky_hills"
+            ? this.getTerrainObstacleGeometry(
+                "rocky-horizon",
+                () => new THREE.ConeGeometry(1, 1, 5),
+              )
+            : this.getTerrainObstacleGeometry(
+                "open-horizon",
+                () => new THREE.DodecahedronGeometry(1, 0),
+              );
+    const horizonMaterial = new THREE.MeshBasicMaterial({
+      color: spec.horizon,
+      side: THREE.DoubleSide,
+      fog: true,
+    });
+    const backdrop = new THREE.InstancedMesh(geometry, horizonMaterial, count);
     backdrop.name = "battlefield-horizon";
+    backdrop.castShadow = false;
+    backdrop.receiveShadow = false;
 
     const matrix = new THREE.Matrix4();
     const position = new THREE.Vector3();
@@ -842,13 +1063,21 @@ export class BattleScene {
       const angle = (index / count) * Math.PI * 2 + random() * 0.24;
       const radiusX = terrain.size.x / 2 + 110 + random() * 240;
       const radiusZ = terrain.size.z / 2 + 110 + random() * 240;
-      if (isUrban) {
+      if (terrain.id === "urban_blocks") {
         scale.set(22 + random() * 34, 16 + random() * 42, 22 + random() * 34);
         position.set(Math.cos(angle) * radiusX, scale.y * 0.5 - 0.2, Math.sin(angle) * radiusZ);
         rotation.set(0, random() * Math.PI, 0);
+      } else if (terrain.id === "forest") {
+        scale.set(5 + random() * 7, 12 + random() * 16, 5 + random() * 7);
+        position.set(Math.cos(angle) * radiusX, scale.y * 0.5 - 0.6, Math.sin(angle) * radiusZ);
+        rotation.set(0, random() * Math.PI * 2, 0);
+      } else if (terrain.id === "rocky_hills") {
+        scale.set(58 + random() * 98, 26 + random() * 58, 52 + random() * 88);
+        position.set(Math.cos(angle) * radiusX, scale.y * 0.42 - 1, Math.sin(angle) * radiusZ);
+        rotation.set(0, random() * Math.PI * 2, 0);
       } else {
-        scale.set(80 + random() * 130, 8 + random() * 16, 65 + random() * 110);
-        position.set(Math.cos(angle) * radiusX, scale.y * 0.16, Math.sin(angle) * radiusZ);
+        scale.set(64 + random() * 104, 7 + random() * 13, 52 + random() * 92);
+        position.set(Math.cos(angle) * radiusX, scale.y * 0.14, Math.sin(angle) * radiusZ);
         rotation.set(0, random() * Math.PI * 2, 0);
       }
       quaternion.setFromEuler(rotation);
@@ -860,319 +1089,670 @@ export class BattleScene {
   }
 
   private addTerrainDressing(terrain: TerrainDefinition): void {
-    const spec = terrainTextureSpecs[terrain.id] ?? terrainTextureSpecs.open_field;
-    const random = seededRandom(spec.seed + 6113);
-    const count =
-      terrain.id === "forest"
-        ? 140
-        : terrain.id === "rocky_hills"
-          ? 96
-          : terrain.id === "urban_blocks"
-            ? 56
-            : 90;
-    const geometry =
-      terrain.id === "urban_blocks"
-        ? new THREE.BoxGeometry(1, 1, 1)
-        : terrain.id === "rocky_hills"
-          ? new THREE.DodecahedronGeometry(1, 0)
-          : new THREE.ConeGeometry(0.34, 1, 5);
-    const dressingMaterial = material(
-      terrain.id === "urban_blocks"
-        ? "#3f3f46"
-        : terrain.id === "rocky_hills"
-          ? "#78716c"
-          : terrain.id === "forest"
-            ? "#166534"
-            : "#4d7c0f",
-      {
-        roughness: terrain.id === "urban_blocks" ? 0.82 : 0.9,
-        metalness: terrain.id === "urban_blocks" ? 0.04 : 0,
-      },
-    );
-    const dressing = new THREE.InstancedMesh(geometry, dressingMaterial, count);
-    dressing.name = "battlefield-dressing";
-    dressing.castShadow = true;
-    dressing.receiveShadow = true;
+    const initialStates = allUnitStatesAt(this.result, 0);
+    const protectedStride = Math.max(1, Math.ceil(initialStates.length / 160));
+    const protectedPoints = initialStates
+      .filter((_, index) => index % protectedStride === 0)
+      .map((state) => ({ x: state.position.x, z: state.position.z }));
+    const plan = buildTerrainVisualPlan({
+      setupSeed: this.result.normalizedSetup.seed,
+      setupHash: this.result.normalizedSetup.setupHash,
+      terrain,
+      obstacles: this.result.runtimeTerrain.obstacles,
+      protectedPoints,
+    });
+    this.terrainVisualInstanceCount = 0;
 
     const matrix = new THREE.Matrix4();
     const position = new THREE.Vector3();
-    const rotation = new THREE.Euler();
-    const quaternion = new THREE.Quaternion();
     const scale = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    const alignQuaternion = new THREE.Quaternion();
+    const yawQuaternion = new THREE.Quaternion();
+    const quaternion = new THREE.Quaternion();
 
-    for (let index = 0; index < count; index += 1) {
-      const x = (random() - 0.5) * terrain.size.x * 0.92;
-      const z = (random() - 0.5) * terrain.size.z * 0.92;
-      const baseSize = 0.55 + random() * 1.15;
-      const groundY = terrainHeightAt(terrain, x, z);
-      const yaw = random() * Math.PI * 2;
-      if (terrain.id === "urban_blocks") {
-        scale.set(baseSize * (0.7 + random()), 0.18 + random() * 0.18, baseSize * 1.45);
-        position.set(x, groundY + scale.y * 0.5 + 0.08, z);
-        rotation.set(random() * 0.08, yaw, random() * 0.08);
-      } else if (terrain.id === "rocky_hills") {
-        scale.set(baseSize * 1.05, baseSize * (0.36 + random() * 0.22), baseSize * 0.82);
-        position.set(x, groundY + scale.y * 0.42, z);
-        rotation.set(random() * 0.45, yaw, random() * 0.45);
-      } else {
-        const height = terrain.id === "forest" ? baseSize * 1.55 : baseSize * 0.9;
-        scale.set(baseSize * 0.42, height, baseSize * 0.42);
-        position.set(x, groundY + height * 0.48, z);
-        rotation.set(random() * 0.12, yaw, random() * 0.12);
+    for (const visualLayer of plan.layers) {
+      if (visualLayer.placements.length === 0) {
+        continue;
       }
-      quaternion.setFromEuler(rotation);
-      matrix.compose(position, quaternion, scale);
-      dressing.setMatrixAt(index, matrix);
-    }
-    dressing.instanceMatrix.needsUpdate = true;
-    this.scene.add(dressing);
-
-    const detailCount =
-      terrain.id === "forest"
-        ? 120
-        : terrain.id === "rocky_hills"
-          ? 150
-          : terrain.id === "urban_blocks"
-            ? 48
-            : 170;
-    const detailGeometry =
-      terrain.id === "urban_blocks"
-        ? new THREE.BoxGeometry(1, 1, 1)
-        : terrain.id === "rocky_hills"
-          ? new THREE.DodecahedronGeometry(1, 0)
-          : new THREE.ConeGeometry(0.4, 1, 4);
-    const detailMaterial = material(
-      terrain.id === "urban_blocks"
-        ? "#52525b"
-        : terrain.id === "rocky_hills"
-          ? "#8a8378"
-          : terrain.id === "forest"
-            ? "#2f6b33"
-            : "#7d8f45",
-      { roughness: 0.94, metalness: 0 },
-    );
-    const detail = new THREE.InstancedMesh(detailGeometry, detailMaterial, detailCount);
-    detail.name = "battlefield-detail";
-    detail.receiveShadow = true;
-
-    for (let index = 0; index < detailCount; index += 1) {
-      const x = (random() - 0.5) * terrain.size.x * 0.95;
-      const z = (random() - 0.5) * terrain.size.z * 0.95;
-      const groundY = terrainHeightAt(terrain, x, z);
-      const yaw = random() * Math.PI * 2;
-      if (terrain.id === "urban_blocks") {
-        scale.set(0.5 + random() * 1.1, 0.12 + random() * 0.16, 0.4 + random() * 0.9);
-        position.set(x, groundY + scale.y * 0.5 + 0.05, z);
-        rotation.set(0, yaw, random() * 0.1);
-      } else if (terrain.id === "rocky_hills") {
-        const size = 0.16 + random() * 0.4;
-        scale.set(size * 1.2, size * 0.7, size);
-        position.set(x, groundY + scale.y * 0.4, z);
-        rotation.set(random() * 0.8, yaw, random() * 0.8);
-      } else {
-        const height = terrain.id === "forest" ? 0.5 + random() * 0.7 : 0.3 + random() * 0.5;
-        scale.set(0.5 + random() * 0.7, height, 0.5 + random() * 0.7);
-        position.set(x, groundY + height * 0.42, z);
-        rotation.set(random() * 0.22, yaw, random() * 0.22);
+      const isPlanar = visualLayer.geometry === "patch" || visualLayer.geometry === "disc";
+      const visualMaterial =
+        visualLayer.geometry === "patch"
+          ? new THREE.MeshBasicMaterial({
+              color: "#ffffff",
+              vertexColors: true,
+              transparent: true,
+              opacity: visualLayer.opacity,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            })
+          : material("#ffffff", {
+              roughness: visualLayer.roughness,
+              metalness: visualLayer.metalness,
+              transparent: visualLayer.opacity < 1,
+              opacity: visualLayer.opacity,
+              side: isPlanar ? THREE.DoubleSide : THREE.FrontSide,
+            });
+      visualMaterial.vertexColors = true;
+      if (visualLayer.opacity < 1 || isPlanar) {
+        visualMaterial.depthWrite = false;
+        visualMaterial.polygonOffset = true;
+        visualMaterial.polygonOffsetFactor = -1;
+        visualMaterial.polygonOffsetUnits = -1;
       }
-      quaternion.setFromEuler(rotation);
-      matrix.compose(position, quaternion, scale);
-      detail.setMatrixAt(index, matrix);
+
+      const instances = new THREE.InstancedMesh(
+        this.getTerrainVisualGeometry(visualLayer.geometry),
+        visualMaterial,
+        visualLayer.placements.length,
+      );
+      instances.name = `terrain-visual-${visualLayer.id}`;
+      instances.castShadow = visualLayer.castShadow;
+      instances.receiveShadow = visualLayer.receiveShadow;
+      instances.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+
+      visualLayer.placements.forEach((placement, index) => {
+        position.set(placement.position.x, placement.position.y, placement.position.z);
+        scale.set(placement.scale.x, placement.scale.y, placement.scale.z);
+        normal.set(placement.normal.x, placement.normal.y, placement.normal.z).normalize();
+        if (visualLayer.alignment === "surface") {
+          alignQuaternion.setFromUnitVectors(isPlanar ? PLANE_NORMAL_AXIS : UP_AXIS, normal);
+          yawQuaternion.setFromAxisAngle(normal, placement.yaw);
+          quaternion.multiplyQuaternions(yawQuaternion, alignQuaternion);
+        } else {
+          quaternion.setFromAxisAngle(UP_AXIS, placement.yaw);
+        }
+        matrix.compose(position, quaternion, scale);
+        instances.setMatrixAt(index, matrix);
+        instances.setColorAt(index, color(placement.color));
+      });
+      instances.instanceMatrix.needsUpdate = true;
+      if (instances.instanceColor) {
+        instances.instanceColor.needsUpdate = true;
+      }
+      instances.userData.terrainVisualLayer = visualLayer.id;
+      instances.userData.instanceCount = visualLayer.placements.length;
+      this.terrainVisualInstanceCount += visualLayer.placements.length;
+      this.scene.add(instances);
     }
-    detail.instanceMatrix.needsUpdate = true;
-    this.scene.add(detail);
+  }
+
+  private getTerrainVisualGeometry(key: TerrainVisualGeometry): THREE.BufferGeometry {
+    const cached = this.terrainVisualGeometries.get(key);
+    if (cached) {
+      return cached;
+    }
+    let geometry: THREE.BufferGeometry;
+    switch (key) {
+      case "patch":
+        geometry = new THREE.CircleGeometry(1, 24);
+        break;
+      case "tuft":
+        geometry = new THREE.ConeGeometry(0.46, 1, 5);
+        break;
+      case "flower":
+        geometry = new THREE.IcosahedronGeometry(1, 0);
+        break;
+      case "fern":
+        geometry = new THREE.ConeGeometry(0.68, 1, 7);
+        break;
+      case "shrub":
+        geometry = new THREE.DodecahedronGeometry(0.66, 0);
+        break;
+      case "stone":
+        geometry = new THREE.DodecahedronGeometry(1, 0);
+        break;
+      case "slab":
+      case "box":
+        geometry = new THREE.BoxGeometry(1, 1, 1);
+        break;
+      case "disc":
+        geometry = new THREE.CircleGeometry(1, 20);
+        break;
+    }
+    this.terrainVisualGeometries.set(key, geometry);
+    return geometry;
+  }
+
+  private getTerrainObstacleGeometry(
+    key: string,
+    create: () => THREE.BufferGeometry,
+  ): THREE.BufferGeometry {
+    const cached = this.terrainObstacleGeometries.get(key);
+    if (cached) {
+      return cached;
+    }
+    const geometry = create();
+    this.terrainObstacleGeometries.set(key, geometry);
+    return geometry;
+  }
+
+  private getTerrainMaterial(
+    key: string,
+    value: string,
+    options: NonNullable<Parameters<typeof material>[1]> = {},
+  ): THREE.MeshStandardMaterial {
+    const cached = this.terrainMaterials.get(key);
+    if (cached) {
+      return cached;
+    }
+    const created = material(value, options);
+    this.terrainMaterials.set(key, created);
+    return created;
   }
 
   private addUrbanRoads(terrain: TerrainDefinition): void {
-    const asphalt = material("#27272a", { roughness: 0.88 });
-    const lane = material("#f8fafc", { roughness: 0.76 });
-    const roadWidth = 16;
-    const roadY = 0.075;
-    const horizontalRoadZ = [-80, 0, 80];
-    const verticalRoadX = [-135, -45, 45, 135];
+    type UrbanBoxPlacement = {
+      x: number;
+      y: number;
+      z: number;
+      width: number;
+      height: number;
+      depth: number;
+    };
+    const roadY = 0.045;
+    const roadPlacements: UrbanBoxPlacement[] = [];
+    const sidewalkPlacements: UrbanBoxPlacement[] = [];
+    const lanePlacements: UrbanBoxPlacement[] = [];
+    const crosswalkPlacements: UrbanBoxPlacement[] = [];
 
-    const addRoad = (width: number, depth: number, x: number, z: number): void => {
-      const road = polishedMesh(new THREE.PlaneGeometry(width, depth), asphalt);
-      road.rotation.x = -Math.PI / 2;
-      road.position.set(x, roadY, z);
-      road.receiveShadow = true;
-      this.scene.add(road);
+    const splitSegments = (
+      centers: readonly number[],
+      minimum: number,
+      maximum: number,
+    ): Array<{ center: number; length: number }> => {
+      const result: Array<{ center: number; length: number }> = [];
+      const gap = URBAN_ROAD_WIDTH / 2 + 1;
+      let cursor = minimum;
+      for (const center of centers) {
+        const end = center - gap;
+        if (end > cursor) {
+          result.push({ center: (cursor + end) / 2, length: end - cursor });
+        }
+        cursor = center + gap;
+      }
+      if (cursor < maximum) {
+        result.push({ center: (cursor + maximum) / 2, length: maximum - cursor });
+      }
+      return result;
     };
 
-    for (const z of horizontalRoadZ) {
-      addRoad(terrain.size.x, roadWidth, 0, z);
+    const horizontalSidewalkSegments = splitSegments(
+      URBAN_VERTICAL_ROADS,
+      -terrain.size.x / 2,
+      terrain.size.x / 2,
+    );
+    const verticalSidewalkSegments = splitSegments(
+      URBAN_HORIZONTAL_ROADS,
+      -terrain.size.z / 2,
+      terrain.size.z / 2,
+    );
+
+    for (const z of URBAN_HORIZONTAL_ROADS) {
+      roadPlacements.push({
+        x: 0,
+        y: roadY,
+        z,
+        width: terrain.size.x,
+        height: 0.08,
+        depth: URBAN_ROAD_WIDTH,
+      });
+      for (const side of [-1, 1]) {
+        const sidewalkZ = z + side * (URBAN_ROAD_WIDTH / 2 + URBAN_SIDEWALK_WIDTH / 2);
+        for (const segment of horizontalSidewalkSegments) {
+          sidewalkPlacements.push({
+            x: segment.center,
+            y: 0.13,
+            z: sidewalkZ,
+            width: segment.length,
+            height: 0.24,
+            depth: URBAN_SIDEWALK_WIDTH,
+          });
+        }
+      }
       for (let x = -terrain.size.x / 2 + 24; x < terrain.size.x / 2; x += 44) {
-        const stripe = polishedMesh(new THREE.PlaneGeometry(14, 1.1), lane);
-        stripe.rotation.x = -Math.PI / 2;
-        stripe.position.set(x, roadY + 0.01, z);
-        this.scene.add(stripe);
+        lanePlacements.push({ x, y: 0.1, z, width: 14, height: 0.035, depth: 0.85 });
       }
     }
 
-    for (const x of verticalRoadX) {
-      addRoad(roadWidth, terrain.size.z, x, 0);
+    for (const x of URBAN_VERTICAL_ROADS) {
+      roadPlacements.push({
+        x,
+        y: roadY,
+        z: 0,
+        width: URBAN_ROAD_WIDTH,
+        height: 0.08,
+        depth: terrain.size.z,
+      });
+      for (const side of [-1, 1]) {
+        const sidewalkX = x + side * (URBAN_ROAD_WIDTH / 2 + URBAN_SIDEWALK_WIDTH / 2);
+        for (const segment of verticalSidewalkSegments) {
+          sidewalkPlacements.push({
+            x: sidewalkX,
+            y: 0.13,
+            z: segment.center,
+            width: URBAN_SIDEWALK_WIDTH,
+            height: 0.24,
+            depth: segment.length,
+          });
+        }
+      }
       for (let z = -terrain.size.z / 2 + 24; z < terrain.size.z / 2; z += 44) {
-        const stripe = polishedMesh(new THREE.PlaneGeometry(1.1, 14), lane);
-        stripe.rotation.x = -Math.PI / 2;
-        stripe.position.set(x, roadY + 0.012, z);
-        this.scene.add(stripe);
+        lanePlacements.push({ x, y: 0.1, z, width: 0.85, height: 0.035, depth: 14 });
       }
     }
+
+    for (const x of URBAN_VERTICAL_ROADS) {
+      for (const z of URBAN_HORIZONTAL_ROADS) {
+        for (const offset of [-4, -2, 0, 2, 4]) {
+          crosswalkPlacements.push(
+            {
+              x: x + offset,
+              y: 0.105,
+              z: z - URBAN_ROAD_WIDTH * 0.72,
+              width: 0.9,
+              height: 0.028,
+              depth: 5.4,
+            },
+            {
+              x: x + offset,
+              y: 0.105,
+              z: z + URBAN_ROAD_WIDTH * 0.72,
+              width: 0.9,
+              height: 0.028,
+              depth: 5.4,
+            },
+            {
+              x: x - URBAN_ROAD_WIDTH * 0.72,
+              y: 0.105,
+              z: z + offset,
+              width: 5.4,
+              height: 0.028,
+              depth: 0.9,
+            },
+            {
+              x: x + URBAN_ROAD_WIDTH * 0.72,
+              y: 0.105,
+              z: z + offset,
+              width: 5.4,
+              height: 0.028,
+              depth: 0.9,
+            },
+          );
+        }
+      }
+    }
+
+    const addBatch = (
+      name: string,
+      value: string,
+      roughness: number,
+      placements: UrbanBoxPlacement[],
+    ): void => {
+      const batch = new THREE.InstancedMesh(
+        this.getTerrainVisualGeometry("box"),
+        material(value, { roughness }),
+        placements.length,
+      );
+      batch.name = name;
+      batch.receiveShadow = true;
+      const matrix = new THREE.Matrix4();
+      const position = new THREE.Vector3();
+      const quaternion = new THREE.Quaternion();
+      const scale = new THREE.Vector3();
+      placements.forEach((placement, index) => {
+        position.set(placement.x, placement.y, placement.z);
+        scale.set(placement.width, placement.height, placement.depth);
+        matrix.compose(position, quaternion, scale);
+        batch.setMatrixAt(index, matrix);
+      });
+      batch.instanceMatrix.needsUpdate = true;
+      this.scene.add(batch);
+    };
+
+    addBatch("urban-roads", "#202329", 0.9, roadPlacements);
+    addBatch("urban-sidewalks", "#8d8982", 0.94, sidewalkPlacements);
+    addBatch("urban-lane-markings", "#d9d7cf", 0.78, lanePlacements);
+    addBatch("urban-crosswalks", "#e7e3d9", 0.8, crosswalkPlacements);
   }
 
   private addTreeObstacle(obstacle: TerrainObstacle): void {
-    const trunkMaterial = material("#5b3416", { roughness: 0.86 });
-    const barkBandMaterial = material("#2f1d0f", { roughness: 0.9 });
-    const canopyMaterial = material("#14532d", { roughness: 0.78 });
-    const highlightMaterial = material("#2f7d32", { roughness: 0.82 });
-
-    const trunk = polishedMesh(
-      new THREE.CylinderGeometry(
-        obstacle.size.x * 0.16,
-        obstacle.size.x * 0.22,
-        obstacle.size.y,
-        8,
+    const random = seededRandom(
+      seedToUint(
+        `${this.result.normalizedSetup.seed}:${this.result.normalizedSetup.setupHash}:${obstacle.id}`,
       ),
-      trunkMaterial,
     );
+    const variantRoll = random();
+    const variant = variantRoll < 0.46 ? 0 : variantRoll < 0.92 ? 1 : 2;
+    const trunkMaterial = this.getTerrainMaterial("forest-trunk", "#5b341f", {
+      roughness: 0.9,
+    });
+    const trunkGeometry = this.getTerrainObstacleGeometry(
+      "forest-trunk",
+      () => new THREE.CylinderGeometry(0.16, 0.23, 1, 8),
+    );
+    const trunkHeight = obstacle.size.y * (variant === 2 ? 0.98 : 0.76);
+    const trunk = polishedMesh(trunkGeometry, trunkMaterial);
+    trunk.scale.set(obstacle.size.x, trunkHeight, obstacle.size.z);
     trunk.position.set(
       obstacle.position.x,
-      obstacle.position.y + obstacle.size.y / 2,
+      obstacle.position.y + trunkHeight / 2,
       obstacle.position.z,
     );
     trunk.name = obstacle.id;
     this.scene.add(trunk);
 
-    for (let index = 0; index < 3; index += 1) {
-      const band = polishedMesh(
-        new THREE.TorusGeometry(obstacle.size.x * 0.19, 0.025, 5, 10),
-        barkBandMaterial,
+    if (variant === 0) {
+      const dark = this.getTerrainMaterial("forest-conifer-dark", "#174c2b", {
+        roughness: 0.84,
+      });
+      const light = this.getTerrainMaterial("forest-conifer-light", "#2f7139", {
+        roughness: 0.82,
+      });
+      const canopyGeometry = this.getTerrainObstacleGeometry(
+        "forest-conifer-canopy",
+        () => new THREE.ConeGeometry(1, 1, 10),
       );
-      band.rotation.x = Math.PI / 2;
-      band.position.set(
-        obstacle.position.x,
-        obstacle.position.y + obstacle.size.y * (0.26 + index * 0.19),
-        obstacle.position.z,
-      );
-      this.scene.add(band);
+      for (let layerIndex = 0; layerIndex < 3; layerIndex += 1) {
+        const canopy = polishedMesh(canopyGeometry, layerIndex === 1 ? light : dark);
+        const radius = obstacle.size.x * (0.78 - layerIndex * 0.13);
+        const height = obstacle.size.y * 0.36;
+        canopy.scale.set(radius, height, radius);
+        canopy.position.set(
+          obstacle.position.x,
+          obstacle.position.y + obstacle.size.y * (0.6 + layerIndex * 0.15),
+          obstacle.position.z,
+        );
+        canopy.rotation.y = random() * Math.PI;
+        this.scene.add(canopy);
+      }
+      return;
     }
 
-    for (let layer = 0; layer < 3; layer += 1) {
-      const canopy = polishedMesh(
-        new THREE.ConeGeometry(obstacle.size.x * (1.4 - layer * 0.22), obstacle.size.y * 0.46, 12),
-        layer === 1 ? highlightMaterial : canopyMaterial,
+    if (variant === 1) {
+      const dark = this.getTerrainMaterial("forest-broadleaf-dark", "#24542e", {
+        roughness: 0.86,
+      });
+      const light = this.getTerrainMaterial("forest-broadleaf-light", "#42743b", {
+        roughness: 0.84,
+      });
+      const crownGeometry = this.getTerrainObstacleGeometry(
+        "forest-broadleaf-crown",
+        () => new THREE.DodecahedronGeometry(1, 0),
       );
-      canopy.position.set(
-        obstacle.position.x,
-        obstacle.position.y + obstacle.size.y * (0.72 + layer * 0.16),
-        obstacle.position.z,
+      for (let crownIndex = 0; crownIndex < 5; crownIndex += 1) {
+        const angle = (crownIndex / 5) * Math.PI * 2 + random() * 0.5;
+        const crown = polishedMesh(crownGeometry, crownIndex % 2 === 0 ? dark : light);
+        const crownScale = obstacle.size.x * randomBetweenSeeded(random, 0.42, 0.58);
+        crown.scale.set(
+          crownScale,
+          crownScale * randomBetweenSeeded(random, 0.8, 1.25),
+          crownScale,
+        );
+        crown.position.set(
+          obstacle.position.x + Math.cos(angle) * obstacle.size.x * 0.22,
+          obstacle.position.y + obstacle.size.y * randomBetweenSeeded(random, 0.72, 0.9),
+          obstacle.position.z + Math.sin(angle) * obstacle.size.z * 0.22,
+        );
+        crown.rotation.set(random() * 0.3, random() * Math.PI * 2, random() * 0.3);
+        this.scene.add(crown);
+      }
+      return;
+    }
+
+    const branchMaterial = this.getTerrainMaterial("forest-snag", "#4a392c", {
+      roughness: 0.94,
+    });
+    const branchGeometry = this.getTerrainObstacleGeometry(
+      "forest-snag-branch",
+      () => new THREE.CylinderGeometry(0.05, 0.09, 1, 6),
+    );
+    for (let branchIndex = 0; branchIndex < 3; branchIndex += 1) {
+      const angle = (branchIndex / 3) * Math.PI * 2 + random() * 0.4;
+      const branch = polishedMesh(branchGeometry, branchMaterial);
+      const branchLength = obstacle.size.x * randomBetweenSeeded(random, 0.65, 1.05);
+      branch.scale.set(obstacle.size.x, branchLength, obstacle.size.x);
+      branch.position.set(
+        obstacle.position.x + Math.cos(angle) * branchLength * 0.26,
+        obstacle.position.y + obstacle.size.y * (0.52 + branchIndex * 0.12),
+        obstacle.position.z + Math.sin(angle) * branchLength * 0.26,
       );
-      this.scene.add(canopy);
+      branch.rotation.set(Math.sin(angle) * 0.92, 0, Math.cos(angle) * 0.92);
+      this.scene.add(branch);
     }
   }
 
   private addBuildingObstacle(obstacle: TerrainObstacle): void {
-    const concrete = material("#525252", { roughness: 0.78 });
-    const roofMaterial = material("#27272a", { roughness: 0.7 });
-    const windowMaterial = material("#bae6fd", {
-      roughness: 0.22,
-      metalness: 0.05,
-      emissive: "#38bdf8",
-      emissiveIntensity: 0.08,
-    });
-    const building = polishedMesh(
-      new THREE.BoxGeometry(obstacle.size.x, obstacle.size.y, obstacle.size.z),
-      concrete,
+    const random = seededRandom(
+      seedToUint(
+        `${this.result.normalizedSetup.seed}:${this.result.normalizedSetup.setupHash}:${obstacle.id}`,
+      ),
     );
-    building.position.set(obstacle.position.x, obstacle.size.y / 2, obstacle.position.z);
+    const facadeFamilies = [
+      { key: "brick", body: "#665047", trim: "#3f3530" },
+      { key: "concrete", body: "#666560", trim: "#42423f" },
+      { key: "stucco", body: "#81776a", trim: "#514b44" },
+      { key: "weathered", body: "#555b5d", trim: "#34393b" },
+    ] as const;
+    const family = facadeFamilies[Math.floor(random() * facadeFamilies.length)]!;
+    const concrete = this.getTerrainMaterial(`urban-facade-${family.key}`, family.body, {
+      roughness: 0.86,
+    });
+    const trimMaterial = this.getTerrainMaterial(`urban-trim-${family.key}`, family.trim, {
+      roughness: 0.8,
+    });
+    const roofMaterial = this.getTerrainMaterial("urban-roof", "#2b2e33", {
+      roughness: 0.76,
+      metalness: 0.04,
+    });
+    const buildingGeometry = this.getTerrainVisualGeometry("box");
+    const building = polishedMesh(buildingGeometry, concrete);
+    building.scale.set(obstacle.size.x, obstacle.size.y, obstacle.size.z);
+    building.position.set(
+      obstacle.position.x,
+      obstacle.position.y + obstacle.size.y / 2,
+      obstacle.position.z,
+    );
     building.name = obstacle.id;
     this.scene.add(building);
 
-    const roof = polishedMesh(
-      new THREE.BoxGeometry(obstacle.size.x + 1.6, 0.55, obstacle.size.z + 1.6),
-      roofMaterial,
+    const plinth = polishedMesh(buildingGeometry, trimMaterial);
+    plinth.scale.set(obstacle.size.x + 0.45, 1.15, obstacle.size.z + 0.45);
+    plinth.position.set(obstacle.position.x, obstacle.position.y + 0.58, obstacle.position.z);
+    this.scene.add(plinth);
+
+    const roof = polishedMesh(buildingGeometry, roofMaterial);
+    roof.scale.set(obstacle.size.x + 1.6, 0.55, obstacle.size.z + 1.6);
+    roof.position.set(
+      obstacle.position.x,
+      obstacle.position.y + obstacle.size.y + 0.3,
+      obstacle.position.z,
     );
-    roof.position.set(obstacle.position.x, obstacle.size.y + 0.3, obstacle.position.z);
     this.scene.add(roof);
 
     const rows = Math.max(2, Math.floor(obstacle.size.y / 7));
     const frontBackColumns = Math.max(2, Math.floor(obstacle.size.x / 8));
     const sideColumns = Math.max(2, Math.floor(obstacle.size.z / 8));
-    this.addWindowGrid(
-      obstacle,
+    const windowCount = rows * (frontBackColumns * 2 + sideColumns * 2);
+    const windowMaterial = this.getTerrainMaterial("urban-windows", "#ffffff", {
+      roughness: 0.36,
+      metalness: 0.08,
+      emissive: "#8ea5ae",
+      emissiveIntensity: 0.035,
+      side: THREE.DoubleSide,
+    });
+    windowMaterial.vertexColors = true;
+    const windows = new THREE.InstancedMesh(
+      this.getTerrainObstacleGeometry("urban-window", () => new THREE.PlaneGeometry(1, 1)),
       windowMaterial,
-      rows,
-      frontBackColumns,
-      "front",
-      obstacle.size.z / 2 + 0.035,
+      windowCount,
     );
-    this.addWindowGrid(
-      obstacle,
-      windowMaterial,
-      rows,
-      frontBackColumns,
-      "back",
-      -obstacle.size.z / 2 - 0.035,
-    );
-    this.addWindowGrid(
-      obstacle,
-      windowMaterial,
-      rows,
-      sideColumns,
-      "right",
-      obstacle.size.x / 2 + 0.035,
-    );
-    this.addWindowGrid(
-      obstacle,
-      windowMaterial,
-      rows,
-      sideColumns,
-      "left",
-      -obstacle.size.x / 2 - 0.035,
-    );
-  }
-
-  private addWindowGrid(
-    obstacle: TerrainObstacle,
-    windowMaterial: THREE.MeshStandardMaterial,
-    rows: number,
-    columns: number,
-    side: "front" | "back" | "left" | "right",
-    offset: number,
-  ): void {
-    for (let row = 0; row < rows; row += 1) {
-      for (let column = 0; column < columns; column += 1) {
-        const windowMesh = polishedMesh(new THREE.PlaneGeometry(2.2, 1.4), windowMaterial);
-        const y = 3.4 + row * 5.2;
-        const fraction = columns === 1 ? 0.5 : column / (columns - 1);
-        if (side === "front" || side === "back") {
-          const x =
-            obstacle.position.x - obstacle.size.x * 0.36 + fraction * obstacle.size.x * 0.72;
-          const z = obstacle.position.z + offset;
-          windowMesh.position.set(x, y, z);
-          if (side === "back") {
-            windowMesh.rotation.y = Math.PI;
+    windows.name = `${obstacle.id}-windows`;
+    windows.castShadow = false;
+    windows.receiveShadow = false;
+    const windowColors = ["#314651", "#7897a3", "#adc2c5", "#d0a56c", "#51463f"];
+    const matrix = new THREE.Matrix4();
+    const position = new THREE.Vector3();
+    const rotation = new THREE.Euler();
+    const quaternion = new THREE.Quaternion();
+    const scale = new THREE.Vector3(2.2, 1.4, 1);
+    let windowIndex = 0;
+    const addWindows = (columns: number, side: "front" | "back" | "left" | "right"): void => {
+      for (let row = 0; row < rows; row += 1) {
+        for (let column = 0; column < columns; column += 1) {
+          const fraction = columns === 1 ? 0.5 : column / (columns - 1);
+          const y = obstacle.position.y + 3.4 + row * 5.2;
+          if (side === "front" || side === "back") {
+            position.set(
+              obstacle.position.x - obstacle.size.x * 0.36 + fraction * obstacle.size.x * 0.72,
+              y,
+              obstacle.position.z +
+                (side === "front" ? obstacle.size.z / 2 + 0.036 : -obstacle.size.z / 2 - 0.036),
+            );
+            rotation.set(0, side === "front" ? 0 : Math.PI, 0);
+          } else {
+            position.set(
+              obstacle.position.x +
+                (side === "right" ? obstacle.size.x / 2 + 0.036 : -obstacle.size.x / 2 - 0.036),
+              y,
+              obstacle.position.z - obstacle.size.z * 0.36 + fraction * obstacle.size.z * 0.72,
+            );
+            rotation.set(0, side === "right" ? Math.PI / 2 : -Math.PI / 2, 0);
           }
-        } else {
-          const x = obstacle.position.x + offset;
-          const z =
-            obstacle.position.z - obstacle.size.z * 0.36 + fraction * obstacle.size.z * 0.72;
-          windowMesh.position.set(x, y, z);
-          windowMesh.rotation.y = side === "right" ? Math.PI / 2 : -Math.PI / 2;
+          quaternion.setFromEuler(rotation);
+          matrix.compose(position, quaternion, scale);
+          windows.setMatrixAt(windowIndex, matrix);
+          const litChance = random();
+          const colorIndex =
+            litChance > 0.92
+              ? 3
+              : litChance > 0.72
+                ? 2
+                : litChance > 0.48
+                  ? 1
+                  : litChance > 0.16
+                    ? 0
+                    : 4;
+          windows.setColorAt(windowIndex, color(windowColors[colorIndex]!));
+          windowIndex += 1;
         }
-        this.scene.add(windowMesh);
       }
+    };
+    addWindows(frontBackColumns, "front");
+    addWindows(frontBackColumns, "back");
+    addWindows(sideColumns, "right");
+    addWindows(sideColumns, "left");
+    windows.instanceMatrix.needsUpdate = true;
+    if (windows.instanceColor) {
+      windows.instanceColor.needsUpdate = true;
     }
+    this.scene.add(windows);
+
+    const parapetPlacements = [
+      {
+        x: obstacle.position.x,
+        z: obstacle.position.z + obstacle.size.z / 2,
+        width: obstacle.size.x + 1.2,
+        depth: 0.65,
+      },
+      {
+        x: obstacle.position.x,
+        z: obstacle.position.z - obstacle.size.z / 2,
+        width: obstacle.size.x + 1.2,
+        depth: 0.65,
+      },
+      {
+        x: obstacle.position.x + obstacle.size.x / 2,
+        z: obstacle.position.z,
+        width: 0.65,
+        depth: obstacle.size.z + 1.2,
+      },
+      {
+        x: obstacle.position.x - obstacle.size.x / 2,
+        z: obstacle.position.z,
+        width: 0.65,
+        depth: obstacle.size.z + 1.2,
+      },
+    ];
+    const parapets = new THREE.InstancedMesh(
+      buildingGeometry,
+      trimMaterial,
+      parapetPlacements.length,
+    );
+    parapets.name = `${obstacle.id}-parapets`;
+    parapets.castShadow = true;
+    parapets.receiveShadow = true;
+    parapetPlacements.forEach((placement, index) => {
+      position.set(placement.x, obstacle.position.y + obstacle.size.y + 0.82, placement.z);
+      scale.set(placement.width, 0.9, placement.depth);
+      quaternion.identity();
+      matrix.compose(position, quaternion, scale);
+      parapets.setMatrixAt(index, matrix);
+    });
+    parapets.instanceMatrix.needsUpdate = true;
+    this.scene.add(parapets);
+
+    const rooftopCount = 1 + Math.floor(random() * 3);
+    const rooftopMaterial = this.getTerrainMaterial("urban-rooftop-equipment", "#5f6668", {
+      roughness: 0.66,
+      metalness: 0.22,
+    });
+    const rooftop = new THREE.InstancedMesh(buildingGeometry, rooftopMaterial, rooftopCount);
+    rooftop.name = `${obstacle.id}-rooftop-equipment`;
+    rooftop.castShadow = true;
+    rooftop.receiveShadow = true;
+    for (let index = 0; index < rooftopCount; index += 1) {
+      const width = randomBetweenSeeded(random, 1.8, 4.6);
+      const height = randomBetweenSeeded(random, 0.8, 2.2);
+      const depth = randomBetweenSeeded(random, 1.4, 3.8);
+      position.set(
+        obstacle.position.x +
+          randomBetweenSeeded(random, -obstacle.size.x * 0.25, obstacle.size.x * 0.25),
+        obstacle.position.y + obstacle.size.y + 0.62 + height / 2,
+        obstacle.position.z +
+          randomBetweenSeeded(random, -obstacle.size.z * 0.25, obstacle.size.z * 0.25),
+      );
+      scale.set(width, height, depth);
+      quaternion.setFromAxisAngle(UP_AXIS, random() * Math.PI * 2);
+      matrix.compose(position, quaternion, scale);
+      rooftop.setMatrixAt(index, matrix);
+    }
+    rooftop.instanceMatrix.needsUpdate = true;
+    this.scene.add(rooftop);
   }
 
   private addRockObstacle(obstacle: TerrainObstacle): void {
-    const rockMaterial = material(obstacle.id.startsWith("field") ? "#706a5e" : "#57534e", {
-      roughness: 0.92,
-    });
-    const highlightMaterial = material("#a8a29e", { roughness: 0.88 });
-    const rock = polishedMesh(new THREE.DodecahedronGeometry(1, 0), rockMaterial);
-    rock.scale.set(obstacle.size.x * 0.55, obstacle.size.y * 0.5, obstacle.size.z * 0.55);
-    rock.rotation.set(obstacle.size.x * 0.09, obstacle.size.z * 0.07, obstacle.size.y * 0.04);
+    const random = seededRandom(
+      seedToUint(
+        `${this.result.normalizedSetup.seed}:${this.result.normalizedSetup.setupHash}:${obstacle.id}`,
+      ),
+    );
+    const isFieldRock = obstacle.id.startsWith("field");
+    const palette = isFieldRock
+      ? ["#716b5e", "#817968", "#625f57"]
+      : ["#5b5750", "#71695d", "#807568"];
+    const variant = Math.floor(random() * palette.length);
+    const rockMaterial = this.getTerrainMaterial(
+      `${isFieldRock ? "field" : "rocky"}-rock-${variant}`,
+      palette[variant]!,
+      { roughness: 0.94 },
+    );
+    const highlightMaterial = this.getTerrainMaterial(
+      `${isFieldRock ? "field" : "rocky"}-rock-cap`,
+      isFieldRock ? "#9d937e" : "#a79b87",
+      { roughness: 0.9 },
+    );
+    const rock = polishedMesh(this.getTerrainVisualGeometry("stone"), rockMaterial);
+    rock.scale.set(
+      obstacle.size.x * randomBetweenSeeded(random, 0.48, 0.66),
+      obstacle.size.y * randomBetweenSeeded(random, 0.46, 0.62),
+      obstacle.size.z * randomBetweenSeeded(random, 0.48, 0.66),
+    );
+    rock.rotation.set(
+      randomBetweenSeeded(random, -0.35, 0.35),
+      random() * Math.PI * 2,
+      randomBetweenSeeded(random, -0.35, 0.35),
+    );
     rock.position.set(
       obstacle.position.x,
       obstacle.position.y + obstacle.size.y / 2,
@@ -1181,9 +1761,20 @@ export class BattleScene {
     rock.name = obstacle.id;
     this.scene.add(rock);
 
-    const cap = polishedMesh(new THREE.TetrahedronGeometry(0.5, 0), highlightMaterial);
-    cap.scale.set(obstacle.size.x * 0.35, obstacle.size.y * 0.2, obstacle.size.z * 0.28);
-    cap.rotation.set(-0.5, 0.2, 0.4);
+    const cap = polishedMesh(
+      this.getTerrainObstacleGeometry("rock-cap", () => new THREE.TetrahedronGeometry(0.5, 0)),
+      highlightMaterial,
+    );
+    cap.scale.set(
+      obstacle.size.x * randomBetweenSeeded(random, 0.24, 0.4),
+      obstacle.size.y * randomBetweenSeeded(random, 0.14, 0.26),
+      obstacle.size.z * randomBetweenSeeded(random, 0.2, 0.34),
+    );
+    cap.rotation.set(
+      randomBetweenSeeded(random, -0.7, -0.25),
+      random() * Math.PI,
+      randomBetweenSeeded(random, 0.15, 0.55),
+    );
     cap.position.set(
       obstacle.position.x - obstacle.size.x * 0.12,
       obstacle.position.y + obstacle.size.y * 0.78,

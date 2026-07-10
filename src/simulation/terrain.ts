@@ -9,6 +9,7 @@ import type {
 import type { ContentRegistry } from "../domain/content";
 import { quantize, quantizeVec3 } from "./deterministicMath";
 import { createRng } from "./rng";
+import { URBAN_BUILDING_X, URBAN_BUILDING_Z } from "./urbanLayout";
 
 export type TerrainAabb = {
   minX: number;
@@ -157,9 +158,9 @@ export const generateRuntimeTerrain = (
 
   if (definition.id === "urban_blocks") {
     let index = 0;
-    for (let x = -180; x <= 180; x += 90) {
-      for (let z = -120; z <= 120; z += 80) {
-        if ((x === 0 && z === 0) || rng.chance(0.12)) {
+    for (const x of URBAN_BUILDING_X) {
+      for (const z of URBAN_BUILDING_Z) {
+        if (rng.chance(0.12)) {
           continue;
         }
         const obstacle: TerrainObstacle = {

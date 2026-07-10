@@ -1031,7 +1031,15 @@ const BattleCanvas = ({
       developerMode: false,
     });
     sceneRef.current = scene;
+    const diagnosticsEnabled =
+      import.meta.env.DEV || new URLSearchParams(window.location.search).get("dev") === "true";
+    if (diagnosticsEnabled) {
+      window.__battleDiagnostics = () => scene.getDiagnostics();
+    }
     return () => {
+      if (diagnosticsEnabled) {
+        delete window.__battleDiagnostics;
+      }
       scene.dispose();
       sceneRef.current = null;
     };
