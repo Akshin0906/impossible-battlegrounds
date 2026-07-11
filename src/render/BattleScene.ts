@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type {
   ArmyId,
@@ -61,6 +62,7 @@ type UnitMaterials = {
   accent: THREE.MeshStandardMaterial;
   dark: THREE.MeshStandardMaterial;
   light: THREE.MeshStandardMaterial;
+  skin: THREE.MeshStandardMaterial;
   leather: THREE.MeshStandardMaterial;
   metal: THREE.MeshStandardMaterial;
   energy: THREE.MeshStandardMaterial;
@@ -246,6 +248,23 @@ const PLANE_NORMAL_AXIS = new THREE.Vector3(0, 0, 1);
 const MARKER_COLOR_ROUTING = new THREE.Color("#f59e0b");
 const MARKER_COLOR_DOWNED = new THREE.Color("#9ca3af");
 
+const createCapsuleBetween = (
+  start: THREE.Vector3,
+  end: THREE.Vector3,
+  radius: number,
+  meshMaterial: THREE.Material,
+): THREE.Mesh => {
+  const direction = end.clone().sub(start);
+  const length = direction.length();
+  const mesh = polishedMesh(
+    new THREE.CapsuleGeometry(radius, Math.max(radius * 0.5, length - radius * 2), 5, 8),
+    meshMaterial,
+  );
+  mesh.position.copy(start).add(end).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(UP_AXIS, direction.normalize());
+  return mesh;
+};
+
 const cameraTrackingBlendAlpha = (elapsedSeconds: number, halfLifeSeconds: number): number =>
   1 - 2 ** (-Math.max(0, elapsedSeconds) / halfLifeSeconds);
 
@@ -325,6 +344,24 @@ const polishedMesh = (
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
+};
+
+const createCurvedPanelGeometry = (
+  width: number,
+  height: number,
+  depth: number,
+  curve: number,
+): THREE.BoxGeometry => {
+  const geometry = new RoundedBoxGeometry(width, height, depth, 2, Math.min(width, height) * 0.055);
+  const positions = geometry.getAttribute("position");
+  const halfWidth = width / 2;
+  for (let index = 0; index < positions.count; index += 1) {
+    const normalizedX = positions.getX(index) / halfWidth;
+    positions.setZ(index, positions.getZ(index) + curve * (1 - normalizedX * normalizedX));
+  }
+  positions.needsUpdate = true;
+  geometry.computeVertexNormals();
+  return geometry;
 };
 
 const seededRandom = (initialSeed: number): (() => number) => {
@@ -2612,6 +2649,10 @@ export class BattleScene {
       }),
       dark: material("#111827", { roughness: 0.62, metalness: modern || fiction ? 0.22 : 0.04 }),
       light: material("#f8fafc", { roughness: 0.5, metalness: 0.04 }),
+      skin: material(fiction ? "#9ba6b2" : "#b98262", {
+        roughness: 0.82,
+        metalness: 0,
+      }),
       leather: material("#5c3a1f", { roughness: 0.72 }),
       metal: material("#cbd5e1", { roughness: 0.34, metalness: 0.55 }),
       energy: material(definition.visual.accentColor, {
@@ -2738,79 +2779,152 @@ export class BattleScene {
     group: THREE.Group,
     scale: number,
     materials: UnitMaterials,
-    options: { armored?: boolean; helmetMaterial?: THREE.MeshStandardMaterial } = {},
+    options: {
+      armored?: boolean;
+      helmetMaterial?: THREE.MeshStandardMaterial;
+      stance?: "rifle";
+    } = {},
   ): void {
     const body = polishedMesh(
-      new THREE.CapsuleGeometry(scale * 0.25, scale * 0.72, 8, 14),
+      new THREE.CylinderGeometry(scale * 0.22, scale * 0.18, scale * 0.68, 12, 2),
       materials.primary,
     );
-    body.position.y = scale * 1.04;
+    body.position.y = scale * 1.08;
     const chest = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.48, scale * 0.42, scale * 0.2),
+      new RoundedBoxGeometry(scale * 0.5, scale * 0.4, scale * 0.22, 1, scale * 0.045),
       options.armored ? materials.metal : materials.secondary,
     );
-    chest.position.set(0, scale * 1.12, scale * 0.06);
-    const head = polishedMesh(new THREE.IcosahedronGeometry(scale * 0.22, 1), materials.light);
-    head.position.y = scale * 1.68;
+    chest.position.set(0, scale * 1.2, scale * 0.055);
+    const pelvis = polishedMesh(
+      new RoundedBoxGeometry(scale * 0.38, scale * 0.22, scale * 0.24, 1, scale * 0.045),
+      materials.primary,
+    );
+    pelvis.position.y = scale * 0.76;
+    const head = polishedMesh(new THREE.SphereGeometry(scale * 0.205, 16, 10), materials.skin);
+    head.scale.set(0.92, 1.06, 0.94);
+    head.position.y = scale * 1.69;
     const helmet = polishedMesh(
-      new THREE.SphereGeometry(scale * 0.25, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2),
+      new THREE.SphereGeometry(scale * 0.25, 16, 8, 0, Math.PI * 2, 0, Math.PI * 0.48),
       options.helmetMaterial ?? materials.secondary,
     );
-    helmet.position.y = scale * 1.78;
+    helmet.scale.set(1, 0.9, 1.04);
+    helmet.position.y = scale * 1.73;
+    const helmetRim = polishedMesh(
+      new THREE.TorusGeometry(scale * 0.205, scale * 0.025, 6, 18),
+      options.helmetMaterial ?? materials.secondary,
+    );
+    helmetRim.rotation.x = Math.PI / 2;
+    helmetRim.position.y = scale * 1.765;
     const neck = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.08, scale * 0.1, scale * 0.16, 8),
-      materials.light,
+      materials.skin,
     );
     neck.position.y = scale * 1.48;
-    const faceBand = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.23, scale * 0.035, scale * 0.035),
-      materials.dark,
+    const leftEye = polishedMesh(new THREE.SphereGeometry(scale * 0.018, 6, 4), materials.dark);
+    const rightEye = leftEye.clone();
+    leftEye.position.set(scale * -0.068, scale * 1.715, scale * 0.19);
+    rightEye.position.set(scale * 0.068, scale * 1.715, scale * 0.19);
+    const nose = polishedMesh(
+      new THREE.ConeGeometry(scale * 0.028, scale * 0.085, 6),
+      materials.skin,
     );
-    faceBand.position.set(0, scale * 1.7, scale * 0.2);
+    nose.rotation.x = Math.PI / 2;
+    nose.position.set(0, scale * 1.675, scale * 0.215);
+    const leftEar = polishedMesh(new THREE.SphereGeometry(scale * 0.038, 7, 5), materials.skin);
+    const rightEar = leftEar.clone();
+    leftEar.scale.z = 0.55;
+    rightEar.scale.z = 0.55;
+    leftEar.position.set(scale * -0.198, scale * 1.69, 0);
+    rightEar.position.set(scale * 0.198, scale * 1.69, 0);
     const belt = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.48, scale * 0.09, scale * 0.24),
+      new RoundedBoxGeometry(scale * 0.44, scale * 0.09, scale * 0.25, 1, scale * 0.025),
       materials.leather,
     );
-    belt.position.set(0, scale * 0.82, 0);
+    belt.position.set(0, scale * 0.84, 0);
     const buckle = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.09, scale * 0.08, scale * 0.04),
+      new RoundedBoxGeometry(scale * 0.09, scale * 0.075, scale * 0.04, 1, scale * 0.012),
       materials.accent,
     );
-    buckle.position.set(0, scale * 0.82, scale * 0.14);
-    group.add(body, chest, neck, head, helmet, faceBand, belt, buckle);
+    buckle.position.set(0, scale * 0.84, scale * 0.145);
+    group.add(
+      body,
+      chest,
+      pelvis,
+      neck,
+      head,
+      helmet,
+      helmetRim,
+      leftEye,
+      rightEye,
+      nose,
+      leftEar,
+      rightEar,
+      belt,
+      buckle,
+    );
 
     for (const side of [-1, 1]) {
-      const upperArm = polishedMesh(
-        new THREE.CapsuleGeometry(scale * 0.055, scale * 0.24, 5, 8),
-        materials.primary,
-      );
-      upperArm.rotation.z = side * 0.34;
-      upperArm.position.set(scale * side * 0.34, scale * 1.24, scale * 0.02);
-      const forearm = polishedMesh(
-        new THREE.CapsuleGeometry(scale * 0.05, scale * 0.22, 5, 8),
+      const rifleStance = options.stance === "rifle";
+      const shoulderCenter = new THREE.Vector3(scale * side * 0.3, scale * 1.35, scale * 0.035);
+      const elbowCenter = rifleStance
+        ? new THREE.Vector3(
+            scale * (side < 0 ? -0.25 : 0.3),
+            scale * (side < 0 ? 1.15 : 1.13),
+            scale * (side < 0 ? 0.18 : 0.08),
+          )
+        : new THREE.Vector3(scale * side * 0.39, scale * 1.06, scale * 0.15);
+      const handCenter = rifleStance
+        ? new THREE.Vector3(
+            scale * (side < 0 ? -0.02 : 0.18),
+            scale * (side < 0 ? 1.05 : 1.02),
+            scale * (side < 0 ? 0.55 : 0.22),
+          )
+        : new THREE.Vector3(scale * side * 0.36, scale * 0.91, scale * 0.35);
+      const shoulder = polishedMesh(
+        new THREE.SphereGeometry(scale * 0.095, 8, 6),
         materials.secondary,
       );
-      forearm.rotation.z = side * 0.18;
-      forearm.position.set(scale * side * 0.42, scale * 0.96, scale * 0.16);
-      const hand = polishedMesh(new THREE.SphereGeometry(scale * 0.075, 8, 6), materials.light);
-      hand.position.set(scale * side * 0.45, scale * 0.78, scale * 0.24);
+      shoulder.scale.set(1.12, 0.9, 1);
+      shoulder.position.copy(shoulderCenter);
+      const upperArm = createCapsuleBetween(
+        shoulderCenter,
+        elbowCenter,
+        scale * 0.06,
+        materials.primary,
+      );
+      const elbow = polishedMesh(
+        new THREE.SphereGeometry(scale * 0.062, 8, 6),
+        materials.secondary,
+      );
+      elbow.position.copy(elbowCenter);
+      const forearm = createCapsuleBetween(
+        elbowCenter,
+        handCenter,
+        scale * 0.052,
+        materials.secondary,
+      );
+      const hand = polishedMesh(new THREE.SphereGeometry(scale * 0.07, 8, 6), materials.skin);
+      hand.position.copy(handCenter);
 
       const thigh = polishedMesh(
-        new THREE.CapsuleGeometry(scale * 0.075, scale * 0.28, 5, 8),
+        new THREE.CapsuleGeometry(scale * 0.082, scale * 0.27, 5, 8),
         materials.primary,
       );
       thigh.position.set(scale * side * 0.14, scale * 0.58, 0);
+      const knee = polishedMesh(new THREE.SphereGeometry(scale * 0.075, 8, 6), materials.secondary);
+      knee.scale.z = 1.08;
+      knee.position.set(scale * side * 0.14, scale * 0.4, scale * 0.025);
       const shin = polishedMesh(
-        new THREE.CapsuleGeometry(scale * 0.065, scale * 0.24, 5, 8),
+        new THREE.CapsuleGeometry(scale * 0.068, scale * 0.23, 5, 8),
         materials.dark,
       );
-      shin.position.set(scale * side * 0.14, scale * 0.27, scale * 0.015);
+      shin.position.set(scale * side * 0.14, scale * 0.25, scale * 0.015);
       const boot = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.16, scale * 0.11, scale * 0.27),
+        new RoundedBoxGeometry(scale * 0.17, scale * 0.13, scale * 0.29, 1, scale * 0.035),
         materials.dark,
       );
       boot.position.set(scale * side * 0.14, scale * 0.08, scale * 0.06);
-      group.add(upperArm, forearm, hand, thigh, shin, boot);
+      group.add(shoulder, upperArm, elbow, forearm, hand, thigh, knee, shin, boot);
     }
 
     if (options.armored) {
@@ -2999,16 +3113,16 @@ export class BattleScene {
     if (definition.visual.archetype === "android") {
       if (loadout.toggles.heavyWeapon === true) {
         const heavyReceiver = polishedMesh(
-          new THREE.BoxGeometry(scale * 0.72, scale * 0.14, scale * 0.14),
+          new RoundedBoxGeometry(scale * 0.18, scale * 0.16, scale * 0.84, 1, scale * 0.035),
           materials.metal,
         );
-        heavyReceiver.position.set(scale * 0.45, scale * 1.04, scale * 0.34);
+        heavyReceiver.position.set(scale * 0.16, scale * 1.05, scale * 0.34);
         const heavyBarrel = polishedMesh(
           new THREE.CylinderGeometry(scale * 0.035, scale * 0.035, scale * 0.62, 10),
           materials.dark,
         );
-        heavyBarrel.rotation.z = Math.PI / 2;
-        heavyBarrel.position.set(scale * 1.05, scale * 1.04, scale * 0.34);
+        heavyBarrel.rotation.x = Math.PI / 2;
+        heavyBarrel.position.set(scale * 0.16, scale * 1.05, scale * 1.05);
         group.add(heavyReceiver, heavyBarrel);
       }
       if (loadout.toggles.fasterMobility === true) {
@@ -3086,7 +3200,7 @@ export class BattleScene {
     const shieldY = scale * 1.08;
     const shieldZ = scale * 0.34;
     const scutum = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.44, scale * 0.78, scale * 0.075),
+      createCurvedPanelGeometry(scale * 0.44, scale * 0.78, scale * 0.075, scale * 0.06),
       materials.primary,
     );
     scutum.position.set(shieldX, shieldY, shieldZ);
@@ -3095,21 +3209,21 @@ export class BattleScene {
       materials.accent,
     );
     const bottomTrim = topTrim.clone();
-    topTrim.position.set(shieldX, shieldY + scale * 0.38, shieldZ + scale * 0.01);
-    bottomTrim.position.set(shieldX, shieldY - scale * 0.38, shieldZ + scale * 0.01);
+    topTrim.position.set(shieldX, shieldY + scale * 0.38, shieldZ + scale * 0.1);
+    bottomTrim.position.set(shieldX, shieldY - scale * 0.38, shieldZ + scale * 0.1);
     const leftTrim = polishedMesh(
       new THREE.BoxGeometry(scale * 0.055, scale * 0.78, scale * 0.085),
       materials.accent,
     );
     const rightTrim = leftTrim.clone();
-    leftTrim.position.set(shieldX - scale * 0.22, shieldY, shieldZ + scale * 0.01);
-    rightTrim.position.set(shieldX + scale * 0.22, shieldY, shieldZ + scale * 0.01);
+    leftTrim.position.set(shieldX - scale * 0.22, shieldY, shieldZ + scale * 0.05);
+    rightTrim.position.set(shieldX + scale * 0.22, shieldY, shieldZ + scale * 0.05);
     const boss = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.08, scale * 0.08, scale * 0.045, 14),
       materials.metal,
     );
     boss.rotation.x = Math.PI / 2;
-    boss.position.set(shieldX, shieldY, shieldZ + scale * 0.065);
+    boss.position.set(shieldX, shieldY, shieldZ + scale * 0.13);
     const shieldWingLeft = polishedMesh(
       new THREE.BoxGeometry(scale * 0.2, scale * 0.045, scale * 0.085),
       materials.accent,
@@ -3117,8 +3231,8 @@ export class BattleScene {
     const shieldWingRight = shieldWingLeft.clone();
     shieldWingLeft.rotation.z = -0.52;
     shieldWingRight.rotation.z = 0.52;
-    shieldWingLeft.position.set(shieldX - scale * 0.08, shieldY, shieldZ + scale * 0.06);
-    shieldWingRight.position.set(shieldX + scale * 0.08, shieldY, shieldZ + scale * 0.06);
+    shieldWingLeft.position.set(shieldX - scale * 0.08, shieldY, shieldZ + scale * 0.13);
+    shieldWingRight.position.set(shieldX + scale * 0.08, shieldY, shieldZ + scale * 0.13);
     const crest = polishedMesh(
       new THREE.BoxGeometry(scale * 0.12, scale * 0.18, scale * 0.58),
       materials.primary,
@@ -3307,53 +3421,65 @@ export class BattleScene {
     this.addHumanoidBase(group, scale, materials, {
       armored: true,
       helmetMaterial: materials.primary,
+      stance: "rifle",
     });
     const vest = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.52, scale * 0.44, scale * 0.24),
+      new RoundedBoxGeometry(scale * 0.52, scale * 0.44, scale * 0.25, 1, scale * 0.055),
       materials.secondary,
     );
     vest.position.set(0, scale * 1.12, scale * 0.1);
     const helmetBand = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.34, scale * 0.05, scale * 0.12),
+      new THREE.TorusGeometry(scale * 0.208, scale * 0.018, 5, 18),
       materials.dark,
     );
-    helmetBand.position.set(0, scale * 1.78, scale * 0.18);
+    helmetBand.rotation.x = Math.PI / 2;
+    helmetBand.position.set(0, scale * 1.72, 0);
     const rifle = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.92, scale * 0.06, scale * 0.065),
+      new RoundedBoxGeometry(scale * 0.12, scale * 0.1, scale * 0.66, 1, scale * 0.025),
       materials.dark,
     );
-    rifle.position.set(scale * 0.34, scale * 1.08, scale * 0.42);
-    rifle.rotation.z = -0.08;
+    rifle.position.set(scale * 0.1, scale * 1.04, scale * 0.33);
     const barrel = polishedMesh(
-      new THREE.CylinderGeometry(scale * 0.018, scale * 0.018, scale * 0.38, 8),
+      new THREE.CylinderGeometry(scale * 0.018, scale * 0.021, scale * 0.42, 8),
       materials.dark,
     );
-    barrel.rotation.z = Math.PI / 2;
-    barrel.position.set(scale * 0.9, scale * 1.08, scale * 0.42);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(scale * 0.1, scale * 1.04, scale * 0.86);
     const rifleStock = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.3, scale * 0.12, scale * 0.09),
+      new RoundedBoxGeometry(scale * 0.2, scale * 0.16, scale * 0.3, 1, scale * 0.035),
       materials.leather,
     );
-    rifleStock.position.set(scale * -0.19, scale * 1.08, scale * 0.42);
-    rifleStock.rotation.z = -0.12;
+    rifleStock.position.set(scale * 0.1, scale * 1.05, scale * -0.14);
     const rifleMagazine = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.12, scale * 0.22, scale * 0.08),
+      new RoundedBoxGeometry(scale * 0.11, scale * 0.22, scale * 0.13, 1, scale * 0.02),
       materials.dark,
     );
-    rifleMagazine.rotation.z = -0.16;
-    rifleMagazine.position.set(scale * 0.39, scale * 0.94, scale * 0.42);
+    rifleMagazine.rotation.x = -0.18;
+    rifleMagazine.position.set(scale * 0.1, scale * 0.91, scale * 0.22);
     const rifleOptic = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.2, scale * 0.08, scale * 0.08),
+      new RoundedBoxGeometry(scale * 0.1, scale * 0.09, scale * 0.18, 1, scale * 0.025),
       materials.accent,
     );
-    rifleOptic.position.set(scale * 0.45, scale * 1.17, scale * 0.42);
+    rifleOptic.position.set(scale * 0.1, scale * 1.16, scale * 0.42);
+    const rifleGrip = polishedMesh(
+      new RoundedBoxGeometry(scale * 0.09, scale * 0.19, scale * 0.1, 1, scale * 0.02),
+      materials.dark,
+    );
+    rifleGrip.rotation.x = -0.16;
+    rifleGrip.position.set(scale * 0.1, scale * 0.92, scale * 0.04);
+    const handguard = polishedMesh(
+      new THREE.CylinderGeometry(scale * 0.058, scale * 0.058, scale * 0.34, 8),
+      materials.primary,
+    );
+    handguard.rotation.x = Math.PI / 2;
+    handguard.position.set(scale * 0.1, scale * 1.04, scale * 0.65);
     const backpack = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.36, scale * 0.44, scale * 0.18),
+      new RoundedBoxGeometry(scale * 0.36, scale * 0.44, scale * 0.2, 1, scale * 0.045),
       materials.dark,
     );
     backpack.position.set(0, scale * 1.12, scale * -0.2);
     const pouchLeft = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.13, scale * 0.12, scale * 0.08),
+      new RoundedBoxGeometry(scale * 0.13, scale * 0.12, scale * 0.09, 1, scale * 0.025),
       materials.leather,
     );
     const pouchRight = pouchLeft.clone();
@@ -3367,6 +3493,8 @@ export class BattleScene {
       rifleStock,
       rifleMagazine,
       rifleOptic,
+      rifleGrip,
+      handguard,
       backpack,
       pouchLeft,
       pouchRight,
@@ -3391,8 +3519,8 @@ export class BattleScene {
         new THREE.CylinderGeometry(scale * 0.022, scale * 0.022, scale * 0.34, 8),
         materials.dark,
       );
-      suppressor.rotation.z = Math.PI / 2;
-      suppressor.position.set(scale * 1.13, scale * 1.08, scale * 0.42);
+      suppressor.rotation.x = Math.PI / 2;
+      suppressor.position.set(scale * 0.1, scale * 1.04, scale * 1.15);
       group.add(visor, leftTube, rightTube, suppressor);
     } else if (definition.id === "us_marine") {
       const shoulderPatch = polishedMesh(
@@ -3422,6 +3550,9 @@ export class BattleScene {
     const chest = polishedMesh(new THREE.IcosahedronGeometry(scale * 0.2, 1), materials.secondary);
     chest.scale.set(1.15, 0.9, 0.8);
     chest.position.set(scale * 0.45, scale * 0.62, 0);
+    const haunches = polishedMesh(new THREE.IcosahedronGeometry(scale * 0.2, 1), materials.primary);
+    haunches.scale.set(1.2, 0.95, 0.9);
+    haunches.position.set(scale * -0.43, scale * 0.61, 0);
     const head = polishedMesh(new THREE.IcosahedronGeometry(scale * 0.2, 1), materials.primary);
     head.scale.set(1.05, 0.82, 0.78);
     head.position.set(scale * 0.78, scale * 0.78, 0);
@@ -3445,18 +3576,31 @@ export class BattleScene {
     const nose = polishedMesh(new THREE.SphereGeometry(scale * 0.07, 8, 6), materials.dark);
     nose.position.set(scale * 1.08, scale * 0.76, 0);
     const jaw = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.22, scale * 0.07, scale * 0.14),
-      materials.light,
+      new RoundedBoxGeometry(scale * 0.22, scale * 0.07, scale * 0.14, 1, scale * 0.018),
+      materials.secondary,
     );
     jaw.position.set(scale * 0.94, scale * 0.67, 0);
     for (const x of [-0.42, 0.32]) {
       for (const z of [-0.12, 0.12]) {
-        const leg = polishedMesh(
-          new THREE.CapsuleGeometry(scale * 0.035, scale * 0.34, 5, 8),
+        const hip = new THREE.Vector3(scale * x, scale * 0.53, scale * z);
+        const hock = new THREE.Vector3(
+          scale * (x < 0 ? x - 0.07 : x + 0.05),
+          scale * 0.27,
+          scale * z,
+        );
+        const ankle = new THREE.Vector3(
+          scale * (x < 0 ? x - 0.02 : x + 0.09),
+          scale * 0.11,
+          scale * z,
+        );
+        const upperLeg = createCapsuleBetween(hip, hock, scale * 0.045, materials.primary);
+        const lowerLeg = createCapsuleBetween(hock, ankle, scale * 0.035, materials.dark);
+        const paw = polishedMesh(
+          new RoundedBoxGeometry(scale * 0.18, scale * 0.075, scale * 0.11, 1, scale * 0.025),
           materials.dark,
         );
-        leg.position.set(scale * x, scale * 0.26, scale * z);
-        group.add(leg);
+        paw.position.set(ankle.x + scale * 0.035, scale * 0.055, ankle.z);
+        group.add(upperLeg, lowerLeg, paw);
       }
     }
     const tail = polishedMesh(
@@ -3465,7 +3609,20 @@ export class BattleScene {
     );
     tail.rotation.z = Math.PI / 2.7;
     tail.position.set(scale * -0.72, scale * 0.72, 0);
-    group.add(body, chest, head, snout, leftEar, rightEar, leftEye, rightEye, nose, jaw, tail);
+    group.add(
+      body,
+      chest,
+      haunches,
+      head,
+      snout,
+      leftEar,
+      rightEar,
+      leftEye,
+      rightEye,
+      nose,
+      jaw,
+      tail,
+    );
     group.userData.visualScale = 1.35;
     return group;
   }
@@ -3509,12 +3666,25 @@ export class BattleScene {
     nose.position.set(scale * 1.12, scale * 0.74, 0);
     for (const x of [-0.42, 0.32]) {
       for (const z of [-0.16, 0.16]) {
+        const hip = new THREE.Vector3(scale * x, scale * 0.6, scale * z);
+        const hock = new THREE.Vector3(
+          scale * (x < 0 ? x - 0.04 : x + 0.05),
+          scale * 0.32,
+          scale * z,
+        );
+        const ankle = new THREE.Vector3(
+          scale * (x < 0 ? x - 0.01 : x + 0.08),
+          scale * 0.13,
+          scale * z,
+        );
+        const upperLeg = createCapsuleBetween(hip, hock, scale * 0.085, materials.primary);
+        const lowerLeg = createCapsuleBetween(hock, ankle, scale * 0.07, materials.dark);
         const paw = polishedMesh(
-          new THREE.CapsuleGeometry(scale * 0.07, scale * 0.42, 5, 8),
+          new RoundedBoxGeometry(scale * 0.24, scale * 0.11, scale * 0.18, 1, scale * 0.035),
           materials.dark,
         );
-        paw.position.set(scale * x, scale * 0.28, scale * z);
-        group.add(paw);
+        paw.position.set(ankle.x + scale * 0.045, scale * 0.075, ankle.z);
+        group.add(upperLeg, lowerLeg, paw);
       }
     }
     group.add(body, shoulderHump, head, muzzle, leftEar, rightEar, leftEye, rightEye, nose);
@@ -3667,12 +3837,12 @@ export class BattleScene {
   ): THREE.Group {
     const scale = definition.size;
     const torso = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.58, scale * 0.8, scale * 0.36),
+      new RoundedBoxGeometry(scale * 0.58, scale * 0.8, scale * 0.36, 1, scale * 0.07),
       materials.primary,
     );
     torso.position.y = scale * 1.08;
     const helmet = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.34, scale * 0.32, scale * 0.3),
+      new RoundedBoxGeometry(scale * 0.34, scale * 0.32, scale * 0.3, 1, scale * 0.06),
       materials.primary,
     );
     helmet.position.y = scale * 1.68;
@@ -3688,12 +3858,12 @@ export class BattleScene {
     chestReactor.position.set(0, scale * 1.17, scale * 0.23);
     for (const x of [-0.42, 0.42]) {
       const shoulder = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.28, scale * 0.2, scale * 0.42),
+        new RoundedBoxGeometry(scale * 0.28, scale * 0.2, scale * 0.42, 1, scale * 0.055),
         materials.accent,
       );
       shoulder.position.set(scale * x, scale * 1.38, 0);
       const arm = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.16, scale * 0.58, scale * 0.18),
+        new RoundedBoxGeometry(scale * 0.16, scale * 0.58, scale * 0.18, 1, scale * 0.04),
         materials.primary,
       );
       arm.position.set(scale * x, scale * 0.95, scale * 0.02);
@@ -3703,7 +3873,7 @@ export class BattleScene {
       );
       repulsor.position.set(scale * x, scale * 0.68, scale * 0.11);
       const gauntlet = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.2, scale * 0.22, scale * 0.24),
+        new RoundedBoxGeometry(scale * 0.2, scale * 0.22, scale * 0.24, 1, scale * 0.045),
         materials.metal,
       );
       gauntlet.position.set(scale * x, scale * 0.7, 0);
@@ -3711,24 +3881,24 @@ export class BattleScene {
     }
     for (const x of [-0.17, 0.17]) {
       const leg = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.16, scale * 0.68, scale * 0.2),
+        new RoundedBoxGeometry(scale * 0.16, scale * 0.68, scale * 0.2, 1, scale * 0.04),
         materials.primary,
       );
       leg.position.set(scale * x, scale * 0.34, 0);
       const knee = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.18, scale * 0.15, scale * 0.12),
+        new RoundedBoxGeometry(scale * 0.18, scale * 0.15, scale * 0.12, 1, scale * 0.035),
         materials.accent,
       );
       knee.position.set(scale * x, scale * 0.48, scale * 0.14);
       const boot = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.22, scale * 0.16, scale * 0.34),
+        new RoundedBoxGeometry(scale * 0.22, scale * 0.16, scale * 0.34, 1, scale * 0.045),
         materials.dark,
       );
       boot.position.set(scale * x, scale * 0.08, scale * 0.06);
       group.add(leg, knee, boot);
     }
     const jetpack = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.38, scale * 0.62, scale * 0.16),
+      new RoundedBoxGeometry(scale * 0.38, scale * 0.62, scale * 0.16, 1, scale * 0.045),
       materials.dark,
     );
     jetpack.position.set(0, scale * 1.08, scale * -0.3);
@@ -3740,21 +3910,21 @@ export class BattleScene {
     leftWing.position.set(scale * -0.3, scale * 1.14, scale * -0.48);
     rightWing.position.set(scale * 0.3, scale * 1.14, scale * -0.48);
     const missilePod = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.46, scale * 0.12, scale * 0.18),
+      new RoundedBoxGeometry(scale * 0.46, scale * 0.12, scale * 0.18, 1, scale * 0.035),
       materials.dark,
     );
     missilePod.position.set(0, scale * 1.55, scale * -0.18);
     const forearmBlaster = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.38, scale * 0.16, scale * 0.18),
+      new RoundedBoxGeometry(scale * 0.18, scale * 0.16, scale * 0.42, 1, scale * 0.035),
       materials.dark,
     );
-    forearmBlaster.position.set(scale * 0.48, scale * 0.88, scale * 0.1);
+    forearmBlaster.position.set(scale * 0.48, scale * 0.88, scale * 0.22);
     const blasterMuzzle = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.06, scale * 0.06, scale * 0.1, 10),
       materials.energy,
     );
-    blasterMuzzle.rotation.z = Math.PI / 2;
-    blasterMuzzle.position.set(scale * 0.69, scale * 0.88, scale * 0.1);
+    blasterMuzzle.rotation.x = Math.PI / 2;
+    blasterMuzzle.position.set(scale * 0.48, scale * 0.88, scale * 0.48);
     group.add(
       torso,
       helmet,
@@ -3778,12 +3948,12 @@ export class BattleScene {
   ): THREE.Group {
     const scale = definition.size;
     const torso = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.42, scale * 0.7, scale * 0.24),
+      new RoundedBoxGeometry(scale * 0.42, scale * 0.7, scale * 0.24, 1, scale * 0.055),
       materials.primary,
     );
     torso.position.y = scale * 1.08;
     const head = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.28, scale * 0.24, scale * 0.24),
+      new RoundedBoxGeometry(scale * 0.28, scale * 0.24, scale * 0.24, 1, scale * 0.045),
       materials.primary,
     );
     head.position.y = scale * 1.62;
@@ -3795,12 +3965,36 @@ export class BattleScene {
     const chestCore = polishedMesh(new THREE.SphereGeometry(scale * 0.11, 10, 8), materials.energy);
     chestCore.position.set(0, scale * 1.16, scale * 0.16);
     for (const x of [-0.32, 0.32]) {
-      const upperArm = polishedMesh(
-        new THREE.CylinderGeometry(scale * 0.045, scale * 0.045, scale * 0.42, 8),
+      const shoulderCenter = new THREE.Vector3(scale * x, scale * 1.35, 0);
+      const elbowCenter = new THREE.Vector3(
+        scale * (x < 0 ? -0.25 : 0.29),
+        scale * 1.17,
+        scale * (x < 0 ? 0.18 : 0.08),
+      );
+      const handCenter = new THREE.Vector3(
+        scale * (x < 0 ? -0.01 : 0.16),
+        scale * (x < 0 ? 1.07 : 1.05),
+        scale * (x < 0 ? 0.53 : 0.23),
+      );
+      const upperArm = createCapsuleBetween(
+        shoulderCenter,
+        elbowCenter,
+        scale * 0.045,
         materials.secondary,
       );
-      upperArm.rotation.z = x < 0 ? -0.22 : 0.22;
-      upperArm.position.set(scale * x, scale * 1.12, 0);
+      const forearm = createCapsuleBetween(
+        elbowCenter,
+        handCenter,
+        scale * 0.04,
+        materials.secondary,
+      );
+      const elbowJoint = polishedMesh(
+        new THREE.SphereGeometry(scale * 0.055, 8, 6),
+        materials.energy,
+      );
+      elbowJoint.position.copy(elbowCenter);
+      const hand = polishedMesh(new THREE.SphereGeometry(scale * 0.052, 8, 6), materials.metal);
+      hand.position.copy(handCenter);
       const leg = polishedMesh(
         new THREE.CylinderGeometry(scale * 0.06, scale * 0.055, scale * 0.58, 8),
         materials.secondary,
@@ -3810,13 +4004,13 @@ export class BattleScene {
         new THREE.SphereGeometry(scale * 0.08, 8, 6),
         materials.energy,
       );
-      shoulderJoint.position.set(scale * x, scale * 1.36, 0);
+      shoulderJoint.position.copy(shoulderCenter);
       const foot = polishedMesh(
-        new THREE.BoxGeometry(scale * 0.16, scale * 0.1, scale * 0.28),
+        new RoundedBoxGeometry(scale * 0.16, scale * 0.1, scale * 0.28, 1, scale * 0.03),
         materials.dark,
       );
       foot.position.set(scale * (x * 0.42), scale * 0.06, scale * 0.06);
-      group.add(upperArm, shoulderJoint, leg, foot);
+      group.add(upperArm, forearm, elbowJoint, hand, shoulderJoint, leg, foot);
     }
     const antenna = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.01, scale * 0.012, scale * 0.34, 6),
@@ -3824,16 +4018,16 @@ export class BattleScene {
     );
     antenna.position.set(scale * 0.12, scale * 1.88, 0);
     const rifle = polishedMesh(
-      new THREE.BoxGeometry(scale * 0.82, scale * 0.055, scale * 0.055),
+      new RoundedBoxGeometry(scale * 0.1, scale * 0.075, scale * 0.72, 1, scale * 0.02),
       materials.dark,
     );
-    rifle.position.set(scale * 0.36, scale * 1.05, scale * 0.34);
+    rifle.position.set(scale * 0.16, scale * 1.05, scale * 0.3);
     const rifleBarrel = polishedMesh(
       new THREE.CylinderGeometry(scale * 0.022, scale * 0.022, scale * 0.46, 8),
       materials.dark,
     );
-    rifleBarrel.rotation.z = Math.PI / 2;
-    rifleBarrel.position.set(scale * 0.95, scale * 1.05, scale * 0.34);
+    rifleBarrel.rotation.x = Math.PI / 2;
+    rifleBarrel.position.set(scale * 0.16, scale * 1.05, scale * 0.88);
     group.add(torso, head, visor, chestCore, antenna, rifle, rifleBarrel);
     group.userData.visualScale = 1.3;
     return group;
@@ -3848,7 +4042,18 @@ export class BattleScene {
     shape.lineTo(scale * -0.2, scale * -0.34);
     shape.lineTo(scale * -0.28, scale * 0.14);
     shape.lineTo(0, scale * 0.45);
-    const shield = polishedMesh(new THREE.ShapeGeometry(shape), shieldMaterial);
+    const depth = scale * 0.055;
+    const geometry = new THREE.ExtrudeGeometry(shape, {
+      depth,
+      steps: 1,
+      bevelEnabled: true,
+      bevelSegments: 1,
+      bevelSize: scale * 0.018,
+      bevelThickness: scale * 0.014,
+      curveSegments: 2,
+    });
+    geometry.translate(0, 0, -depth / 2);
+    const shield = polishedMesh(geometry, shieldMaterial);
     return shield;
   }
 
